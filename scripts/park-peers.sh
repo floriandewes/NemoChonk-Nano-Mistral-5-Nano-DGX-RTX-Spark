@@ -19,19 +19,18 @@ park_one_peer() {
   [[ -n "$token" ]] && auth=(-H "Authorization: Bearer $token")
 
   body=$(mktemp)
-  trap 'rm -f "$body"' RETURN
 
   code=$(curl -sS -m 5 -o "$body" -w '%{http_code}' "${auth[@]}" "$base/admin/resident" 2>/dev/null || true)
   if [[ "$code" == "000" || -z "$code" || "$code" == "404" ]]; then
-    return 0
+    rm -f "$body"; return 0
   fi
   if [[ "$code" == "401" ]]; then
-    park_peers_fail "peer $base rejected TF_PARK_TOKEN (HTTP 401)"
+    rm -f "$body"; park_peers_fail "peer $base rejected TF_PARK_TOKEN (HTTP 401)"
   fi
   if [[ "$code" == "200" ]]; then
     mask=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(0 if d.get("parked") is True else d.get("resident_mask", 1))' "$body" 2>/dev/null || echo "1")
     if park_mask_clear "$mask"; then
-      return 0
+      rm -f "$body"; return 0
     fi
   fi
 
@@ -42,9 +41,9 @@ park_one_peer() {
       -H 'Content-Type: application/json' -d "$payload" "$base/admin/park" 2>/dev/null || true)
     if [[ "$code" == "200" ]]; then
       mask=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(0 if d.get("parked") is True else d.get("resident_mask", 0))' "$body" 2>/dev/null || echo "0")
-      park_mask_clear "$mask" || park_peers_fail "peer $base park left resident_mask=$mask"
+      park_mask_clear "$mask" || { rm -f "$body"; park_peers_fail "peer $base park left resident_mask=$mask"; }
       park_peers_log "parked $base"
-      return 0
+      rm -f "$body"; return 0
     fi
     if [[ "$code" == "409" || "$code" == "503" ]]; then
       park_peers_log "peer $base busy (HTTP $code), retrying ($attempt/100)..."
@@ -52,10 +51,14 @@ park_one_peer() {
       continue
     fi
     if [[ "$code" == "000" || -z "$code" ]]; then
-      return 0
+      rm -f "$body"; return 0
     fi
-    park_peers_fail "peer $base returned HTTP $code: $(cat "$body" 2>/dev/null || true)"
+    local err_msg
+    err_msg="$(cat "$body" 2>/dev/null || true)"
+    rm -f "$body"
+    park_peers_fail "peer $base returned HTTP $code: ${err_msg}"
   done
+  rm -f "$body"
   park_peers_fail "peer $base stayed busy after 100 attempts"
 }
 
