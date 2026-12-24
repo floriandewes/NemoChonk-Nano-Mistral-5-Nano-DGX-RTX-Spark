@@ -23,6 +23,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("RAYON_NUM_THREADS", "1")
 
+from park_manager import ParkClient, ParkSupervisor, check_park_auth, park_boot
 from tekken_tokenizer import TekkenTokenizer, split_reasoning_and_tools
 
 
@@ -33,6 +34,7 @@ class ShmImageRingClient:
         self._lib = None
         self._ring = None
         self._shm_name = b""
+        self._generation = -1
         so_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "build", "libnc_shm.so"))
         if not os.path.exists(so_path):
             return
@@ -84,6 +86,16 @@ class ShmImageRingClient:
         except Exception:
             self._lib = None
             self._ring = None
+
+    def sync_generation(self, generation: int) -> None:
+        if generation != self._generation:
+            if self._ring and self._lib:
+                try:
+                    self._lib.nc_shm_ring_close(self._ring)
+                except Exception:
+                    pass
+                self._ring = None
+            self._generation = generation
 
     def _ensure_open(self) -> bool:
         if self._ring:
@@ -407,6 +419,37 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
         "# HELP nemochonk_max_slots Maximum concurrent slots.",
         "# TYPE nemochonk_max_slots gauge",
         f"nemochonk_max_slots{{{lbl}}} {max_slots}",
+        "# HELP tensorfold:parked 1 when model weights are parked (shed from GPU), 0 when resident.",
+        "# TYPE tensorfold:parked gauge",
+        "tensorfold:parked 0",
+        "# HELP tensorfold:resident_mask Bitmask of resident TP ranks (0 when parked).",
+        "# TYPE tensorfold:resident_mask gauge",
+        "tensorfold:resident_mask 1",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _format_parked_metrics(model_name: str) -> str:
+    lbl = f'model_name="{model_name}"'
+    lines = [
+        "# HELP nemochonk_up Engine health status (1=up).",
+        "# TYPE nemochonk_up gauge",
+        "nemochonk_up 1",
+        "# HELP vllm:num_requests_running Number of active concurrent requests.",
+        "# TYPE vllm:num_requests_running gauge",
+        f"vllm:num_requests_running{{{lbl}}} 0",
+        "# HELP vllm:num_requests_waiting Number of queued requests.",
+        "# TYPE vllm:num_requests_waiting gauge",
+        f"vllm:num_requests_waiting{{{lbl}}} 0",
+        "# HELP vllm:gpu_cache_usage_perc Fraction of KV/SSM slot capacity in use.",
+        "# TYPE vllm:gpu_cache_usage_perc gauge",
+        f"vllm:gpu_cache_usage_perc{{{lbl}}} 0.000000",
+        "# HELP tensorfold:parked 1 when model weights are parked (shed from GPU), 0 when resident.",
+        "# TYPE tensorfold:parked gauge",
+        "tensorfold:parked 1",
+        "# HELP tensorfold:resident_mask Bitmask of resident TP ranks (0 when parked).",
+        "# TYPE tensorfold:resident_mask gauge",
+        "tensorfold:resident_mask 0",
     ]
     return "\n".join(lines) + "\n"
 
@@ -416,6 +459,7 @@ def make_handler(
     tokenizer: TekkenTokenizer,
     model_name: str,
     shm_ring: ShmImageRingClient | None = None,
+    park_client: ParkClient | None = None,
 ):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -426,10 +470,13 @@ def make_handler(
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
-        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+        def _send_json(self, code: int, obj: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
             body = json.dumps(obj).encode("utf-8")
             self.send_response(code)
             self._cors_headers()
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -463,14 +510,60 @@ def make_handler(
             self._send_json(401, {"error": "unauthorized"})
             return False
 
+        def _check_park_auth(self) -> bool:
+            if check_park_auth(self.headers.get("Authorization")):
+                return True
+            self._send_json(401, {"error": {"message": "unauthorized"}})
+            return False
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path == "/admin/resident":
+                if not self._check_park_auth():
+                    return
+                if park_client is None or not park_client.enabled():
+                    self._send_json(404, {"error": {"message": "unknown path /admin/resident"}})
+                    return
+                st = park_client.status()
+                self._send_json(
+                    200,
+                    {
+                        "resident_mask": int(st.get("resident_mask", 0)),
+                        "parked": bool(st.get("parked", False)),
+                        "generating": int(st.get("generating", 0)),
+                        "lock": bool(st.get("lock", False)),
+                    },
+                )
+                return
             if path == "/health":
+                if park_client is not None and park_client.enabled():
+                    st = park_client.status()
+                    if st.get("parked"):
+                        self._send_json(
+                            200,
+                            {
+                                "status": "parked",
+                                "parked": True,
+                                "resident_mask": 0,
+                                "max_seq_len": int(os.environ.get("MAX_SEQ_LEN", "524288")),
+                                "max_slots": int(os.environ.get("MAX_SLOTS", "8")),
+                                "vision": True,
+                            },
+                        )
+                        return
                 try:
-                    self._send_json(200, client.health())
+                    h = client.health()
+                    h.setdefault("parked", False)
+                    h.setdefault("resident_mask", 1)
+                    self._send_json(200, h)
                 except Exception as exc:
                     self._send_json(503, {"status": "unavailable", "error": str(exc)})
-            elif path == "/metrics":
+            elif path in ("/metrics", "/v1/metrics"):
+                if park_client is not None and park_client.enabled():
+                    st = park_client.status()
+                    if st.get("parked"):
+                        self._send_text(200, _format_parked_metrics(model_name))
+                        return
                 try:
                     h = client.health()
                     self._send_text(200, _format_prometheus_metrics(h, model_name))
@@ -522,6 +615,29 @@ def make_handler(
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path in ("/admin/park", "/admin/unpark"):
+                if not self._check_park_auth():
+                    return
+                if park_client is None or not park_client.enabled():
+                    self._send_json(404, {"error": {"message": f"unknown path {path}"}})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    length = 0
+                raw = self.rfile.read(max(0, min(length, 65536))) if length > 0 else b""
+                holder = None
+                if raw:
+                    try:
+                        parsed = json.loads(raw.decode("utf-8"))
+                        if isinstance(parsed, dict) and parsed.get("holder"):
+                            holder = str(parsed["holder"])
+                    except Exception:
+                        pass
+                res = park_client.park(holder=holder) if path == "/admin/park" else park_client.unpark(holder=holder)
+                extra = {"Retry-After": str(res["retry_after"])} if res.get("retry_after") else None
+                self._send_json(int(res.get("code", 500)), res.get("body", {"ok": False}), extra_headers=extra)
+                return
             if path.startswith("/v1/") and not self._check_auth():
                 return
             max_body = int(os.environ.get("NC_MAX_BODY_BYTES", str(64 * 1024 * 1024)))
@@ -588,7 +704,16 @@ def make_handler(
             tmp_img_paths: list[str] = []
             shm_slots: list[int] = []
             shm_gens: list[int] = []
+            acquired = False
             try:
+                if park_client is not None and park_client.enabled():
+                    acq = park_client.acquire()
+                    if int(acq.get("code", 500)) != 200:
+                        self._send_json(int(acq.get("code", 503)), acq.get("body", {"error": "parked"}))
+                        return
+                    acquired = True
+                    if shm_ring is not None:
+                        shm_ring.sync_generation(int((acq.get("body") or {}).get("generation", 0)))
                 prompt_ids, images = tokenizer.encode_chat(messages, reasoning_effort=effort, tools=tools)
                 img_descs: list[dict[str, Any]] = []
                 if images:
@@ -878,6 +1003,8 @@ def make_handler(
                 traceback.print_exc()
                 self._send_json(500, {"error": str(exc)})
             finally:
+                if acquired and park_client is not None:
+                    park_client.release()
                 if shm_slots and shm_ring is not None:
                     shm_ring.abort(shm_slots, shm_gens)
                 for p in tmp_img_paths:
@@ -887,11 +1014,18 @@ def make_handler(
                         pass
 
         def _handle_completion(self, body: dict[str, Any]) -> None:
+            acquired = False
             try:
                 prompt = body.get("prompt", "")
                 if not isinstance(prompt, str):
                     self._send_json(400, {"error": "prompt must be a string"})
                     return
+                if park_client is not None and park_client.enabled():
+                    acq = park_client.acquire()
+                    if int(acq.get("code", 500)) != 200:
+                        self._send_json(int(acq.get("code", 503)), acq.get("body", {"error": "parked"}))
+                        return
+                    acquired = True
                 prompt_ids = [tokenizer.bos_id] + tokenizer.encode_text(prompt)
                 req = {
                     "prompt_ids": prompt_ids,
@@ -930,12 +1064,39 @@ def make_handler(
                 )
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
+            finally:
+                if acquired and park_client is not None:
+                    park_client.release()
 
     return Handler
 
 
+def _build_supervisor(args: argparse.Namespace) -> ParkSupervisor | None:
+    raw_cmd = args.engine_cmd_json or os.environ.get("NC_ENGINE_CMD_JSON", "").strip()
+    if not raw_cmd:
+        return None
+    cmd = json.loads(raw_cmd)
+    if not isinstance(cmd, list) or not cmd:
+        raise ValueError("NC_ENGINE_CMD_JSON must be a non-empty JSON string array")
+    ctrl_sock = args.park_socket or f"{args.socket}.park"
+    timeout = float(os.environ.get("ENGINE_TIMEOUT", "1800"))
+    log_path = os.environ.get("NC_ENGINE_LOG", "").strip() or None
+    return ParkSupervisor(
+        engine_cmd=[str(x) for x in cmd],
+        sock_path=args.socket,
+        ctrl_sock_path=ctrl_sock,
+        engine_timeout=timeout,
+        boot_parked=park_boot(),
+        engine_log_path=log_path,
+    )
+
+
 def _run_multiprocess_master(args: argparse.Namespace) -> None:
     workers = max(1, int(args.workers))
+    supervisor = _build_supervisor(args)
+    park_sock = args.park_socket or (supervisor.ctrl_sock_path if supervisor is not None else "")
+    if supervisor is not None:
+        supervisor.start()
     base_cmd = [
         sys.executable,
         os.path.abspath(__file__),
@@ -947,6 +1108,8 @@ def _run_multiprocess_master(args: argparse.Namespace) -> None:
         "--workers", "1",
         "--reuse-port",
     ]
+    if park_sock:
+        base_cmd.extend(["--park-socket", park_sock])
     procs: list[subprocess.Popen] = []
     stopping = False
 
@@ -974,6 +1137,7 @@ def _run_multiprocess_master(args: argparse.Namespace) -> None:
         env["OPENBLAS_NUM_THREADS"] = "1"
         env["RAYON_NUM_THREADS"] = "1"
         env["NC_HTTP_WORKER_ID"] = str(wid)
+        env.pop("NC_ENGINE_CMD_JSON", None)
         procs.append(subprocess.Popen(base_cmd, env=env))
 
     try:
@@ -987,6 +1151,7 @@ def _run_multiprocess_master(args: argparse.Namespace) -> None:
                     env["OPENBLAS_NUM_THREADS"] = "1"
                     env["RAYON_NUM_THREADS"] = "1"
                     env["NC_HTTP_WORKER_ID"] = str(i)
+                    env.pop("NC_ENGINE_CMD_JSON", None)
                     procs[i] = subprocess.Popen(base_cmd, env=env)
             time.sleep(0.2)
     finally:
@@ -1003,6 +1168,8 @@ def _run_multiprocess_master(args: argparse.Namespace) -> None:
                 p.wait(timeout=rem)
             except subprocess.TimeoutExpired:
                 p.kill()
+        if supervisor is not None:
+            supervisor.stop()
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1020,6 +1187,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--port", type=int, default=8888)
     ap.add_argument("--workers", type=int, default=int(os.environ.get("HTTP_WORKERS", "4")))
     ap.add_argument("--reuse-port", action="store_true", help="Enable SO_REUSEPORT (used by multiprocess workers)")
+    ap.add_argument("--park-socket", default="", help="Unix control socket for ParkSupervisor")
+    ap.add_argument("--engine-cmd-json", default="", help="JSON command array to supervise nemochonk_engine for park/unpark")
     return ap.parse_args(argv)
 
 
@@ -1030,21 +1199,39 @@ def main() -> None:
         _run_multiprocess_master(args)
         return
 
+    supervisor = _build_supervisor(args)
+    park_sock = args.park_socket or (supervisor.ctrl_sock_path if supervisor is not None else "")
+    if supervisor is not None:
+        supervisor.start()
+
     tok = TekkenTokenizer(args.model_dir)
     client = EngineClient(args.socket)
     shm_ring = ShmImageRingClient(args.socket)
+    park_client = ParkClient(park_sock) if park_sock else None
     wid = os.environ.get("NC_HTTP_WORKER_ID", "0")
     server = ReusePortThreadingHTTPServer(
         (args.host, args.port),
-        make_handler(client, tok, args.model_name, shm_ring),
+        make_handler(client, tok, args.model_name, shm_ring, park_client),
         reuse_port=args.reuse_port,
     )
+
+    if supervisor is not None:
+        def _stop_single(_sig, _frame) -> None:
+            threading.Thread(target=server.shutdown, daemon=True).start()
+        signal.signal(signal.SIGTERM, _stop_single)
+        signal.signal(signal.SIGINT, _stop_single)
+
     print(
         f"[http-w{wid}] OpenAI-compatible multimodal server listening on http://{args.host}:{args.port} "
-        f"(reuse_port={args.reuse_port}, shm_ring={'on' if shm_ring._ring else 'fallback'})",
+        f"(reuse_port={args.reuse_port}, shm_ring={'on' if shm_ring._ring else 'fallback'}, "
+        f"park={'on' if (park_client and park_client.enabled()) else 'off'})",
         flush=True,
     )
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        if supervisor is not None:
+            supervisor.stop()
 
 
 if __name__ == "__main__":

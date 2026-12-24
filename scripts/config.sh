@@ -68,6 +68,22 @@ SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-60}"
 DRY_RUN="${DRY_RUN:-0}"
 ANIM_FRAMES="${ANIM_FRAMES:-50}"         # 50 * 0.10s = 5s animated cat banner
 
+# Rank/process park (GLM/DeepSeek/Qwen4/llmodem compatible):
+# - TF_PARK_BOOT=0 (default): boot resident (parking active TF_PARK_PEERS first).
+# - TF_PARK_BOOT=1: boot parked in ~1s (0 GiB GPU used); auto-unparks on first request or POST /admin/unpark.
+# - TF_PARK_TOKEN: bearer token for /admin/* routes. An explicit token (env, scripts/local.sh, or .env)
+#   is kept; otherwise a start mints a fresh random 24-byte hex token.
+export TF_PARK_BOOT="${TF_PARK_BOOT:-0}"
+export TF_PARK_HOLDER="${TF_PARK_HOLDER:-nemochonk}"
+export TF_PARK_NODES="${TF_PARK_NODES:-spark-sgta,spark-s0}"
+export TF_PARK_PEERS="${TF_PARK_PEERS:-}"
+export TF_PARK_AUTO="${TF_PARK_AUTO:-1}"
+export TF_PARK_TOKEN="${TF_PARK_TOKEN:-}"
+if [[ -z "${TF_PARK_TOKEN//[[:space:]]/}" ]]; then
+  TF_PARK_TOKEN=$(od -An -N24 -tx1 /dev/urandom | tr -d '[:space:]')
+  export TF_PARK_TOKEN
+fi
+
 SOCK_PATH="${SOCK_PATH:-/tmp/nemochonk_engine.sock}"
 RUN_DIR="${RUN_DIR:-${ROOT}/run}"
 LOG_ARCHIVE_DIR="${LOG_ARCHIVE_DIR:-${ROOT}/logs}"

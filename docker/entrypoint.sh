@@ -97,43 +97,27 @@ cleanup() {
 trap 'cleanup 143' TERM
 trap 'cleanup 130' INT
 
-rm -f "${SOCK_PATH}"
-log "engine: gdp=${GDP_QUANT} trunk=${TRUNK_QUANT} lm_head=${LM_HEAD_QUANT} mtp=${MTP_STEPS} ctx=${MAX_SEQ_LEN} slots=${MAX_SLOTS} model=${MODEL_DIR}"
-"${ROOT}/build/nemochonk_engine" "${ENGINE_ARGS[@]}" &
-engine_pid=$!
-
-log "waiting for engine socket ${SOCK_PATH} (timeout ${ENGINE_TIMEOUT}s; cold start quantizes weights)"
-for ((i = 0; i < ENGINE_TIMEOUT; i++)); do
-  [[ -S "${SOCK_PATH}" ]] && break
-  if ! kill -0 "${engine_pid}" 2>/dev/null; then
-    log "ERROR: engine exited before opening its socket"
-    cleanup 1
+if [[ -z "${NC_DENSE_PREFILL_MX8+x}" && -z "${NC_MOE_PREFILL_QMMA+x}" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+  _nc_cap="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+  if [[ "${_nc_cap}" == "12.1" ]]; then
+    export NC_DENSE_PREFILL_MX8=15
+    export NC_MOE_PREFILL_QMMA=1
   fi
-  sleep 1
-done
-if [[ ! -S "${SOCK_PATH}" ]]; then
-  log "ERROR: timed out waiting for ${SOCK_PATH}"
-  cleanup 1
 fi
 
+rm -f "${SOCK_PATH}"
 if ! "${PY_BIN}" -c "import mistral_common" >/dev/null 2>&1; then
   log "WARN: mistral_common not found in ${PY_BIN}; using pure-Python tokenizer fallback"
 elif ! "${PY_BIN}" -c "import cv2" >/dev/null 2>&1; then
   log "WARN: opencv (cv2) not found in ${PY_BIN}; multimodal image requests will fail with 500 (rebuild image with mistral-common[opencv])"
 fi
 
-log "http: ${HOST}:${PORT} workers=${HTTP_WORKERS}"
-"${PY_BIN}" "${ROOT}/server/http_server.py" \
-  --socket "${SOCK_PATH}" --model-dir "${MODEL_DIR}" --model-name "${MODEL_NAME}" \
-  --host "${HOST}" --port "${PORT}" --workers "${HTTP_WORKERS}" &
-http_pid=$!
+NC_ENGINE_CMD_JSON="$("${PY_BIN}" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \
+  "${ROOT}/build/nemochonk_engine" "${ENGINE_ARGS[@]}")"
+export NC_ENGINE_CMD_JSON
 
-# Either child exiting ends the container (non-zero unless we were asked to stop).
-set +e
-wait -n "${engine_pid}" "${http_pid}"
-rc=$?
-set -e
-if kill -0 "${engine_pid}" 2>/dev/null; then who="http server"; else who="engine"; fi
-log "ERROR: ${who} exited unexpectedly (rc=${rc})"
-(( rc == 0 )) && rc=1
-cleanup "${rc}"
+log "engine: gdp=${GDP_QUANT} trunk=${TRUNK_QUANT} lm_head=${LM_HEAD_QUANT} mtp=${MTP_STEPS} ctx=${MAX_SEQ_LEN} slots=${MAX_SLOTS} model=${MODEL_DIR} park_boot=${TF_PARK_BOOT:-0}"
+log "http: ${HOST}:${PORT} workers=${HTTP_WORKERS} (park-supervised)"
+exec "${PY_BIN}" "${ROOT}/server/http_server.py" \
+  --socket "${SOCK_PATH}" --model-dir "${MODEL_DIR}" --model-name "${MODEL_NAME}" \
+  --host "${HOST}" --port "${PORT}" --workers "${HTTP_WORKERS}"

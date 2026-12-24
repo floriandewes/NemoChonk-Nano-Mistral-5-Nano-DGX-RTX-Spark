@@ -30,6 +30,8 @@ if [[ "${IPC_MODE}" == "host" && "${SOCK_PATH}" == "/tmp/nemochonk_engine.sock" 
 fi
 
 log() { echo "[docker] $*"; }
+show_park_token() { [[ -n "${TF_PARK_TOKEN:-}" ]] && log "park token: ${TF_PARK_TOKEN}"; }
+trap show_park_token EXIT
 run() {
   if [[ "${DRY_RUN}" == "1" ]]; then
     printf '[dry-run]'; printf ' %q' "$@"; printf '\n'
@@ -69,6 +71,7 @@ PASS_VARS=(
   GDP_QUANT TRUNK_QUANT LM_HEAD_QUANT MAX_SEQ_LEN MAX_SLOTS HTTP_WORKERS MTP_STEPS SKIP_PCA
   ENGINE_TIMEOUT ALLOW_LOW_RAM ALLOW_LOW_DISK
   API_KEY NC_API_KEY NC_ALLOW_LOCAL_IMAGES NC_ALLOW_REMOTE_IMAGES NC_MAX_BODY_BYTES NC_MAX_IMAGE_BYTES NC_IPC_TIMEOUT
+  TF_PARK_BOOT TF_PARK_TOKEN TF_PARK_HOLDER TF_PARK_NODES TF_PARK_PEERS TF_PARK_AUTO
 )
 ENV_ARGS=(-e "MODEL_DIR=${MODEL_DIR}" -e "SOCK_PATH=${SOCK_PATH}")
 for v in "${PASS_VARS[@]}"; do
@@ -92,10 +95,15 @@ do_start() {
     return 0
   fi
   ensure_image
+  if [[ "${DRY_RUN}" != "1" && "${TF_PARK_BOOT:-0}" != "1" ]]; then
+    # shellcheck source=scripts/park-peers.sh
+    source "${ROOT}/scripts/park-peers.sh"
+    park_peers
+  fi
   [[ "${MODEL_DIR_SOURCE}" == "hf-cache" ]] || run mkdir -p "${MODEL_DIR}"
   run docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
-  log "starting ${CONTAINER_NAME} (model ${MODEL_DIR}, ${MODEL_DIR_SOURCE})"
-  run docker run -d --name "${CONTAINER_NAME}" --init --gpus all "${USER_ARGS[@]}" \
+  log "starting ${CONTAINER_NAME} (model ${MODEL_DIR}, ${MODEL_DIR_SOURCE}, park_boot=${TF_PARK_BOOT:-0})"
+  run docker run -d --name "${CONTAINER_NAME}" --init --gpus all --restart no "${USER_ARGS[@]}" \
     "${IPC_ARGS[@]}" --network host --ulimit memlock=-1 \
     "${MOUNTS[@]}" "${ENV_ARGS[@]}" "${IMAGE}" serve
   [[ "${DRY_RUN}" == "1" ]] && return 0
@@ -107,7 +115,7 @@ do_start() {
   for _ in $(seq 1 "${total}"); do
     if curl -fsS --max-time 2 "${url}/health" >/dev/null 2>&1; then
       log "ready on ${url} (LAN: http://$(primary_lan_addr):${PORT})"
-      [[ "${SMOKE_TEST}" == "1" ]] && smoke_test "${url}"
+      [[ "${SMOKE_TEST}" == "1" && "${TF_PARK_BOOT:-0}" != "1" ]] && smoke_test "${url}"
       return 0
     fi
     if ! container_running; then

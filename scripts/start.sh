@@ -73,6 +73,8 @@ ENV_VARS=(
 
 HTTP_ENV_VARS=(
   API_KEY NC_API_KEY NC_ALLOW_LOCAL_IMAGES NC_ALLOW_REMOTE_IMAGES NC_MAX_BODY_BYTES NC_MAX_IMAGE_BYTES
+  TF_PARK_BOOT TF_PARK_TOKEN TF_PARK_HOLDER TF_PARK_NODES TF_PARK_PEERS TF_PARK_AUTO
+  ENGINE_TIMEOUT NC_ENGINE_CMD_JSON NC_ENGINE_LOG
 )
 
 archive_previous_logs() {
@@ -198,52 +200,19 @@ if [[ "${MTP_STEPS}" -gt 0 && ! -f "${PCA_SIDECAR}" && "${SKIP_PCA}" != "1" ]]; 
   fi
 fi
 
-echo "[start] Launching nemochonk_engine (gdp=${GDP_QUANT}, trunk=${TRUNK_QUANT}, lm_head=${LM_HEAD_QUANT}, mtp=${MTP_STEPS}, ctx=${MAX_SEQ_LEN}, slots=${MAX_SLOTS})..."
+if [[ "${TF_PARK_BOOT:-0}" != "1" ]]; then
+  # shellcheck source=scripts/park-peers.sh
+  source "${ROOT}/scripts/park-peers.sh"
+  park_peers
+fi
+
+NC_ENGINE_CMD_JSON="$("${PY_BIN}" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \
+  "${ROOT}/build/nemochonk_engine" "${ENGINE_ARGS[@]}")"
+export NC_ENGINE_CMD_JSON
+export NC_ENGINE_LOG="${RUN_DIR}/engine.log"
+
+echo "[start] Launching park-supervised OpenAI multimodal server + nemochonk_engine on http://${HOST}:${PORT} (gdp=${GDP_QUANT}, trunk=${TRUNK_QUANT}, lm_head=${LM_HEAD_QUANT}, mtp=${MTP_STEPS}, ctx=${MAX_SEQ_LEN}, slots=${MAX_SLOTS}, park_boot=${TF_PARK_BOOT:-0})..."
 rm -f "${SOCK_PATH}"
-
-if [[ "${USE_SYSTEMD}" == "1" ]]; then
-  ENV_ARGS=()
-  for var in "${ENV_VARS[@]}"; do
-    if [[ -n "${!var:-}" ]]; then
-      ENV_ARGS+=(--setenv="${var}=${!var}")
-    fi
-  done
-  systemd-run --user --unit=nemochonk-engine --collect \
-    "${ENV_ARGS[@]}" \
-    --property="StandardOutput=file:${RUN_DIR}/engine.log" \
-    --property="StandardError=file:${RUN_DIR}/engine.log" \
-    "${ROOT}/build/nemochonk_engine" \
-    "${ENGINE_ARGS[@]}" 9>&-
-else
-  setsid "${ROOT}/build/nemochonk_engine" \
-    "${ENGINE_ARGS[@]}" \
-    >"${RUN_DIR}/engine.log" 2>&1 </dev/null 9>&- &
-  echo $! > "${RUN_DIR}/engine.pid"
-fi
-
-echo "[start] Waiting for engine socket ${SOCK_PATH} (timeout ${ENGINE_TIMEOUT}s)..."
-for _ in $(seq 1 "${ENGINE_TIMEOUT}"); do
-  if [[ -S "${SOCK_PATH}" ]]; then
-    break
-  fi
-  if [[ "${USE_SYSTEMD}" == "1" ]]; then
-    if ! systemctl --user is-active --quiet nemochonk-engine; then
-      echo "[ERROR] Engine unit exited early. Log:"
-      tail -n 40 "${RUN_DIR}/engine.log" || true
-      exit 1
-    fi
-  elif [[ -f "${RUN_DIR}/engine.pid" ]] && ! kill -0 "$(cat "${RUN_DIR}/engine.pid")" 2>/dev/null; then
-    echo "[ERROR] Engine exited early. Log:"
-    tail -n 40 "${RUN_DIR}/engine.log" || true
-    exit 1
-  fi
-  sleep 1
-done
-if [[ ! -S "${SOCK_PATH}" ]]; then
-  echo "[ERROR] Timed out waiting for engine socket ${SOCK_PATH}. Log:"
-  tail -n 40 "${RUN_DIR}/engine.log" || true
-  exit 1
-fi
 
 if ! "${PY_BIN}" -c "import mistral_common" >/dev/null 2>&1; then
   echo "[WARN] mistral_common not found in ${PY_BIN}; run ./scripts/setup_wsl.sh for the official Tekken v15 tokenizer." >&2
@@ -251,10 +220,9 @@ elif ! "${PY_BIN}" -c "import cv2" >/dev/null 2>&1; then
   echo "[WARN] opencv (cv2) not found in ${PY_BIN}; multimodal image requests will fail with 500. Install mistral-common[opencv] (or run ./scripts/setup_wsl.sh)." >&2
 fi
 
-echo "[start] Launching OpenAI multimodal HTTP server on http://${HOST}:${PORT}..."
 if [[ "${USE_SYSTEMD}" == "1" ]]; then
   HTTP_ENV_ARGS=()
-  for var in "${HTTP_ENV_VARS[@]}"; do
+  for var in "${ENV_VARS[@]}" "${HTTP_ENV_VARS[@]}"; do
     if [[ -n "${!var:-}" ]]; then
       HTTP_ENV_ARGS+=(--setenv="${var}=${!var}")
     fi
@@ -274,34 +242,38 @@ fi
 
 if command -v curl >/dev/null 2>&1; then
   READY=0
-  for _ in $(seq 1 "${HTTP_TIMEOUT}"); do
+  TOTAL_WAIT=$(( ENGINE_TIMEOUT + HTTP_TIMEOUT ))
+  for _ in $(seq 1 "${TOTAL_WAIT}"); do
     if curl -fsS --max-time 2 "${HEALTH_URL}/health" >/dev/null 2>&1; then
       READY=1
       break
     fi
     if [[ "${USE_SYSTEMD}" == "1" ]]; then
       if ! systemctl --user is-active --quiet nemochonk-http; then
-        echo "[ERROR] HTTP unit exited early. Log:"
-        tail -n 40 "${RUN_DIR}/http.log" || true
+        echo "[ERROR] HTTP/park unit exited early. Logs:"
+        tail -n 40 "${RUN_DIR}/http.log" "${RUN_DIR}/engine.log" 2>/dev/null || true
         exit 1
       fi
     elif [[ -f "${RUN_DIR}/http.pid" ]] && ! kill -0 "$(cat "${RUN_DIR}/http.pid")" 2>/dev/null; then
-      echo "[ERROR] HTTP server exited early. Log:"
-      tail -n 40 "${RUN_DIR}/http.log" || true
+      echo "[ERROR] HTTP/park server exited early. Logs:"
+      tail -n 40 "${RUN_DIR}/http.log" "${RUN_DIR}/engine.log" 2>/dev/null || true
       exit 1
     fi
     sleep 1
   done
   if [[ "${READY}" != "1" ]]; then
-    echo "[ERROR] HTTP server did not become healthy on ${HEALTH_URL}/health. Log:"
-    tail -n 40 "${RUN_DIR}/http.log" || true
+    echo "[ERROR] Server did not become healthy on ${HEALTH_URL}/health. Logs:"
+    tail -n 40 "${RUN_DIR}/http.log" "${RUN_DIR}/engine.log" 2>/dev/null || true
     exit 1
   fi
 else
   sleep 2
 fi
 
-run_smoke_test "${HEALTH_URL}" || true
+if [[ "${TF_PARK_BOOT:-0}" != "1" ]]; then
+  run_smoke_test "${HEALTH_URL}" || true
+fi
 
 echo "[start] Ready on http://${HOST}:${PORT} (LAN: http://${LAN_IP}:${PORT})"
 echo "[start] Logs: ${RUN_DIR}/engine.log and ${RUN_DIR}/http.log"
+echo "[start] park token: ${TF_PARK_TOKEN}"
