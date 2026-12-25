@@ -205,6 +205,18 @@ struct ModelWeights {
     ModelConfig cfg;
     RuntimeConfig rt;
     std::vector<BlockSpec> block_specs;
+    int tp_size = 1;
+    int tp_rank = 0;
+
+    int local_gdp_heads() const { return cfg.gdp_n_v_heads / std::max(1, tp_size); }
+    int local_gdp_conv_dim() const { return local_gdp_heads() * 704; }
+    int local_gdp_qkv_gate_dim() const { return local_gdp_heads() * 768; }
+    int local_gdp_v_dim() const { return local_gdp_heads() * 64; }
+    int local_gdp_db_dim() const { return local_gdp_heads() * 4; }
+    int local_dense_hidden() const { return cfg.dense_hidden_dim / std::max(1, tp_size); }
+    int local_shared_hidden() const { return cfg.moe_shared_hidden_dim / std::max(1, tp_size); }
+    int local_moe_experts() const { return cfg.moe_num_experts / std::max(1, tp_size); }
+    int local_moe_expert_start() const { return tp_rank * local_moe_experts(); }
 
     __nv_bfloat16* tok_embeddings       = nullptr; // [262144, 3072] BF16
     __nv_bfloat16* wide_readout_logit   = nullptr; // [3] BF16
@@ -309,15 +321,23 @@ struct SequenceState {
     static constexpr size_t SSM_REPLAY_LAYER_FLOATS = 24ULL + 24ULL * 3ULL * 128ULL + 24ULL * 3ULL * 64ULL;
     static constexpr size_t SSM_REPLAY_BANK_FLOATS  = static_cast<size_t>(GDP_SPEC_MAX) * 32ULL * SSM_REPLAY_LAYER_FLOATS;
 
-    __nv_bfloat16* gdp_conv_ring  = nullptr; // [5, 32, CONV_DIM, 3]
-    float*         gdp_ssm_anchor = nullptr; // [32, 24, 64, 128] (1 canonical anchor slab = 24 MiB/slot!)
-    float*         gdp_ssm_replay = nullptr; // [2, 3, 32, 13848] (2 ping-pong B1 replay banks = 10.14 MiB/slot!)
+    // Runtime TP-aware GDP head count (24 for TP=1, 12 for TP=2)
+    int gdp_n_heads = 24;
+    int conv_dim() const { return gdp_n_heads * 704; }
+    size_t conv_layer_elems() const { return static_cast<size_t>(conv_dim()) * CONV_HIST; }
+    size_t ssm_layer_elems() const { return static_cast<size_t>(gdp_n_heads) * 64ULL * 128ULL; }
+    size_t ssm_replay_layer_floats() const { return static_cast<size_t>(gdp_n_heads) * (1ULL + 3ULL * 128ULL + 3ULL * 64ULL); }
+    size_t ssm_replay_bank_floats() const { return static_cast<size_t>(GDP_SPEC_MAX) * 32ULL * ssm_replay_layer_floats(); }
+
+    __nv_bfloat16* gdp_conv_ring  = nullptr; // [5, 32, conv_dim, 3]
+    float*         gdp_ssm_anchor = nullptr; // [32, gdp_n_heads, 64, 128]
+    float*         gdp_ssm_replay = nullptr; // [2, 3, 32, ssm_replay_layer_floats]
     int     gdp_committed_buf     = 0;       // Active committed conv ring index in 0..4
     uint8_t gdp_pending_tau       = 0;       // 0..3 accepted spec rows pending deferred replay into anchor
     uint8_t gdp_replay_read_bank  = 0;       // 0 or 1: bank holding pending replay records
 
     __nv_bfloat16* gdp_conv_state_ptr() const {
-        return gdp_conv_ring + static_cast<size_t>(gdp_committed_buf) * 32ULL * CONV_LAYER_ELEMS;
+        return gdp_conv_ring + static_cast<size_t>(gdp_committed_buf) * 32ULL * conv_layer_elems();
     }
     float* gdp_ssm_state_ptr() const {
         return gdp_ssm_anchor;
@@ -342,7 +362,7 @@ struct SequenceState {
 
     size_t total_state_bytes = 0;
 
-    void allocate(const ModelConfig& cfg, int max_len, bool paged_mode = false);
+    void allocate(const ModelConfig& cfg, int max_len, bool paged_mode = false, int tp_size = 1);
     void reset(cudaStream_t stream);
     void clear_prefix_cache();
     void save_checkpoint(PrefixCheckpoint& dst, const std::vector<int>& toks,

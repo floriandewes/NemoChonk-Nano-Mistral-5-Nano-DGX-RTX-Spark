@@ -279,30 +279,32 @@ void warmup_gdp_wy_workspace();
 // Round 5 Bet 1: Fused causal_conv1d_silu -> gdp_wy_prep_chunk16 + scan + 66-CTA conv_state epilogue!
 // Eliminates 8.474 GB/4K DRAM round-trip of gdp_qkv_conv (0 bit diffs vs unfused conv + WY!).
 void launch_gdp_fused_conv_wy(
-    const __nv_bfloat16* qkv_in,     // [T, in_row_stride] (18432)
+    const __nv_bfloat16* qkv_in,     // [T, in_row_stride] (18432 or 9216)
     int in_row_stride,
-    const __nv_bfloat16* conv_w,     // [16896, 4]
-    __nv_bfloat16* conv_state,       // [16896, 3] (read-only during WY, updated by epilogue)
-    const __nv_bfloat16* decay_beta, // [T, 96]
-    const __nv_bfloat16* A_log,      // [24]
-    const __nv_bfloat16* dt_bias,    // [24]
-    float* ssm_state,                // [24, 64, 128]
-    __nv_bfloat16* out,              // [T, 1536]
+    const __nv_bfloat16* conv_w,     // [conv_dim, 4]
+    __nv_bfloat16* conv_state,       // [conv_dim, 3] (read-only during WY, updated by epilogue)
+    const __nv_bfloat16* decay_beta, // [T, n_heads*4]
+    const __nv_bfloat16* A_log,      // [n_heads]
+    const __nv_bfloat16* dt_bias,    // [n_heads]
+    float* ssm_state,                // [n_heads, 64, 128]
+    __nv_bfloat16* out,              // [T, n_heads*64]
     int T,
     cudaStream_t stream,
     int macro_chunks_override = 0,
-    int persist_l2_override   = -1); // -1 = auto, 0 = off, 1 = on
+    int persist_l2_override   = -1,  // -1 = auto, 0 = off, 1 = on
+    int n_heads               = 24);
 
 void launch_gdp_householder3_recurrent(
-    const __nv_bfloat16* qkv_conv,     // [T, 16896] = [q(3072) | k(9216) | v(4608)]
-    const __nv_bfloat16* decay_beta,   // [T, 96]    = [decay(24) | beta(72)]
-    const __nv_bfloat16* A_log,        // [24]
-    const __nv_bfloat16* dt_bias,      // [24]
-    float* ssm_state,                  // [24, 64, 128] FP32 (in/out)
-    float* ssm_snapshots,              // nullable: [T, 24, 64, 128] FP32 for MTP verify rollback
-    __nv_bfloat16* out,                // [T, 1536] = [T, 24, 64]
+    const __nv_bfloat16* qkv_conv,     // [T, conv_dim]
+    const __nv_bfloat16* decay_beta,   // [T, n_heads*4]
+    const __nv_bfloat16* A_log,        // [n_heads]
+    const __nv_bfloat16* dt_bias,      // [n_heads]
+    float* ssm_state,                  // [n_heads, 64, 128] FP32 (in/out)
+    float* ssm_snapshots,              // nullable: [T, n_heads, 64, 128] FP32 for MTP verify rollback
+    __nv_bfloat16* out,                // [T, n_heads, 64]
     int T,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int n_heads = 24);
 
 // Round 3 Bet 2A/2B: Explicit WY variant launcher for bitwise parity & A/B microbenchmarking
 void launch_gdp_householder3_wy_explicit(
@@ -390,27 +392,29 @@ void launch_gdp_flush_pending_ssm(
     const float* ssm_replay,
     int read_bank,
     int pending_tau,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int n_heads = 24);
 
 void launch_gdp_causal_conv1d_silu_lanes(
     const __nv_bfloat16* qkv_in, // [total_rows, in_row_stride]
     int in_row_stride,
-    const __nv_bfloat16* conv_w, // [16896, 4]
+    const __nv_bfloat16* conv_w, // [conv_dim, 4]
     const GdpRingLaneBatch& batch,
     int gdp_idx,
-    __nv_bfloat16* qkv_out,      // [total_rows, 16896]
+    __nv_bfloat16* qkv_out,      // [total_rows, conv_dim]
     int conv_dim,
     cudaStream_t stream);
 
 void launch_gdp_householder3_recurrent_lanes(
-    const __nv_bfloat16* qkv_conv,   // [total_rows, 16896]
-    const __nv_bfloat16* decay_beta, // [total_rows, 96]
-    const __nv_bfloat16* A_log,      // [24]
-    const __nv_bfloat16* dt_bias,    // [24]
+    const __nv_bfloat16* qkv_conv,   // [total_rows, conv_dim]
+    const __nv_bfloat16* decay_beta, // [total_rows, n_heads*4]
+    const __nv_bfloat16* A_log,      // [n_heads]
+    const __nv_bfloat16* dt_bias,    // [n_heads]
     const GdpRingLaneBatch& batch,
     int gdp_idx,
-    __nv_bfloat16* out,              // [total_rows, 1536]
-    cudaStream_t stream);
+    __nv_bfloat16* out,              // [total_rows, n_heads*64]
+    cudaStream_t stream,
+    int n_heads = 24);
 
 // Round 4 Parallel Track P-B: Device-resident descriptor overloads for CUDA Graph capture!
 void launch_gdp_causal_conv1d_silu_lanes_dev(
@@ -433,7 +437,8 @@ void launch_gdp_householder3_recurrent_lanes_dev(
     int num_lanes,
     int gdp_idx,
     __nv_bfloat16* out,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int n_heads = 24);
 
 // ============================================================================
 // 4. DSA Lightning Indexer + FP8 Sparse MQA (src/kernels/sparse_mqa_kernels.cu)
@@ -668,6 +673,15 @@ void launch_sigmoid_bias_topk(
     int32_t* topk_ids,         // [T, 10]
     float* topk_weights,       // [T, 10]
     int T, int num_experts, int top_k, float routed_scale,
+    cudaStream_t stream);
+
+// Expert-Parallelism (EP=2) ID remapper: maps [e_start, e_end) -> [0, e_end - e_start), else -1.
+void launch_moe_remap_ep_ids(
+    const int32_t* src_ids,
+    int32_t* dst_ids,
+    int total_slots,
+    int e_start,
+    int e_end,
     cudaStream_t stream);
 
 // Fused MXFP4 Latent Routed Experts:

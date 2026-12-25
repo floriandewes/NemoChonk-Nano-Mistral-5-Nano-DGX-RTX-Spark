@@ -44,5 +44,10 @@ for svc in http engine; do
     rm -f "${RUN_DIR}/${svc}.pid"
   fi
 done
+if [[ "${TP_SIZE:-1}" == "2" && -n "${TP_WORKER:-}" ]]; then
+  ssh -o BatchMode=yes -o ConnectTimeout=5 "${TP_WORKER}" \
+    "pkill -TERM -f 'nemochonk_engine.*--tp-port ${TP_MASTER_PORT:-29580}.*--tp-rank 1' 2>/dev/null || true" \
+    </dev/null >/dev/null 2>&1 || true
+fi
 rm -f "${SOCK_PATH}"
 echo "[stop] Stopped."

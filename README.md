@@ -140,6 +140,38 @@ DRY_RUN=1 ./start.sh
 ./stop.sh
 ```
 
+## Optional 2× DGX Spark Mode (`TP_SIZE=2`)
+
+By default `TP_SIZE=1` runs on a single DGX/RTX Spark with zero overhead. On a 2× DGX Spark cluster linked over ConnectX-7 RoCE v2 (with automatic TCP fallback), set `TP_SIZE=2` to shard **GDP (12 heads/rank)**, **Routed MoE (EP=2, 256 experts/rank)**, **Shared Experts (2048/rank)**, and **Dense FFNs (6144/rank)** across both Sparks using a custom zero-copy GPU-mailbox dual-rail `libibverbs` communicator (`src/comm_tp.cu`, `11.4 µs` per CUDA-Graphed 24 KiB AllReduce).
+
+### Prerequisites & Usage
+1. Identical model checkpoint present at `MODEL_DIR` on both Sparks (or set `TP_WORKER_MODEL_DIR`).
+2. Passwordless SSH from rank 0 to rank 1 (`TP_WORKER`, e.g. `fd@10.100.1.102`) and `libibverbs-dev` installed for RoCE v2 (`sudo apt install -y libibverbs-dev rdma-core`; falls back to TCP automatically if absent).
+3. Launch (or persist in `scripts/local.sh`):
+```bash
+TP_SIZE=2 TP_WORKER=fd@10.100.1.102 TP_MASTER_ADDR=10.100.1.101 ./start.sh
+```
+
+Both ranks are managed by `scripts/tp_engine_wrapper.sh` and integrate with TensorFold/`llmodem` park/unpark (`resident_mask=3` when active, `0` when parked — `POST /admin/park` releases GPU/unified RAM on **both** Sparks).
+
+### Measured 1× vs 2× DGX Spark (GB10 `SM121`, `ctx=524288`, `slots=8`, Track B prefill)
+
+| Metric | 1× DGX Spark (`TP_SIZE=1`) | 2× DGX Spark (`TP_SIZE=2`, Dual-Rail RoCE) | Delta |
+|---|---:|---:|---:|
+| **Cold startup** | `160 s` | **`143 s`** | **`-11%`** |
+| **Unified RAM used** | `77 GiB` (`43 GiB` free) | **`53 GiB` (r0) / `47 GiB` (r1)** (`68–74 GiB` free) | **`-24 GiB` on head** |
+| **Decode `C=1`** (`max_tokens=256`) | `56.0 tok/s` | **`76.2 tok/s`** | **`+36.1%`** |
+| **Decode `C=2`** (total / per-stream) | `94.0` / `47.9 tok/s` | **`131.7` / `66.9 tok/s`** | **`+40.1%`** |
+| **Decode `C=4`** (total / per-stream) | `148.1` / `38.2 tok/s` | **`201.4` / `51.6 tok/s`** | **`+36.0%`** |
+| **Decode `C=8`** (total / per-stream) | `189.1` / `23.9 tok/s` | **`262.4` / `33.2 tok/s`** | **`+38.8%`** |
+| **Prefill `4K`** (`~2.8K` tok) | `1,963 tok/s` (`1.40 s`) | **`2,862 tok/s` (`0.96 s`)** | **`+45.8%`** |
+| **Prefill `8K`** (`~5.5K` tok) | `2,616 tok/s` (`2.09 s`) | **`3,424 tok/s` (`1.59 s`)** | **`+30.9%`** |
+| **Prefill `16K`** (`~10.9K` tok) | `3,455 tok/s` (`3.14 s`) | **`3,646 tok/s` (`2.98 s`)** | **`+5.5%`** |
+| **Prefill `32K`** (`~21.6K` tok) | `2,221 tok/s` (`9.74 s`) | **`4,060 tok/s` (`5.33 s`)** | **`+82.8%`** |
+| **Prefill `64K`** (`~43.2K` tok) | `3,952 tok/s` (`10.93 s`) | **`4,355 tok/s` (`9.92 s`)** | **`+10.2%`** |
+| **Prefill `128K`** (`~86.4K` tok) | `3,814 tok/s` (`22.65 s`) | **`4,537 tok/s` (`19.03 s`)** | **`+19.0%`** |
+| **Long-context Needle (`50K` & `100K`)** | PASS | **PASS** (`4,654 tok/s` @ `100K`) | Exact match |
+
 ## Windows RTX Spark (`start.bat`)
 
 NVIDIA **RTX Spark** uses the same Blackwell `SM121` chip as DGX Spark, running Windows. Because `nemochonk_engine` uses Linux/POSIX APIs (`epoll`, `AF_UNIX`, `shm_open`, `mmap`, `posix_fadvise`), [`start.bat`](start.bat) runs the full native CUDA 13 engine end-to-end inside **WSL2 (Ubuntu)** with direct GPU pass-through.
@@ -213,6 +245,9 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | `NC_DRAFT_TEMP_SCALE` | `0.92` | MTP draft sampling temperature scale (exact target distribution preserved; `0.80` reported +7–10% `C=1` decode on DGX Spark GB10 in #10) |
 | `NC_STREAM_PRIO` | `1` | High-priority main stream / low-priority MoE stream |
 | `NC_PARTIAL_SPEC_MAX_B` | `28` | Max concurrency for partial speculative drafting (`R <= 32`) |
+| `TP_SIZE` | `1` | Tensor + Expert parallel world size (`1` = single Spark, `2` = 2× DGX Sparks) |
+| `TP_WORKER` / `TP_MASTER_ADDR` | *(unset)* / `127.0.0.1` | Rank 1 SSH target (`user@ip`) and rank 0 rendezvous IP for `TP_SIZE=2` |
+| `TP_BACKEND` / `TP_IB_DEVS` / `TP_GID_INDEX` | `auto` / `auto` / `-1` | Transport (`auto`\|`roce`\|`tcp`), RDMA devices, and RoCE v2 GID index |
 
 ## Query Example
 

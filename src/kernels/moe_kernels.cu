@@ -419,6 +419,7 @@ __global__ void moe_gather_latent_kernel(
     int pos = blockIdx.x;
     if (pos >= total_slots) return;
     int t = gather_tok[pos];
+    if (t < 0) return;
     const uint4* src = reinterpret_cast<const uint4*>(x_latent + static_cast<int64_t>(t) * latent_dim);
     uint4* dst       = reinterpret_cast<uint4*>(x_grouped + static_cast<int64_t>(pos) * latent_dim);
     int vecs = latent_dim / 8; // 768 / 8 = 96
@@ -1617,6 +1618,7 @@ __global__ void moe_gather_mxfp8_perm_kernel(
     int slot = blockIdx.x;
     if (slot >= valid_slots) return;
     int tok = gather_tok[slot];
+    if (tok < 0) return;
     int tid = threadIdx.x;
 
     const uint4* src_q = reinterpret_cast<const uint4*>(x_fp8_in + static_cast<int64_t>(tok) * L);
@@ -3835,6 +3837,9 @@ void dispatch_moe_prefill_v4_impl(
         g_cbuf.d_small_ids, g_cbuf.d_small_offs, g_cbuf.d_small_cnts,
         g_cbuf.d_tiles, g_cbuf.d_cohort_start, g_cbuf.d_cohort_cnt);
 
+    if (E < 512) {
+        NC_CUDA_CHECK(cudaMemsetAsync(gather_idx_scratch, 0xFF, static_cast<size_t>(total_slots) * sizeof(int32_t), stream));
+    }
     moe_prefill_scatter_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
         topk_ids, topk_weights, total_slots, TOP_K, E,
         g_cbuf.d_cur, gather_idx_scratch, gather_wt_scratch, g_cbuf.d_slot_to_pos);
@@ -4069,6 +4074,30 @@ void set_moe_prefill_allow_persist_l2(bool allow) {
     g_moe_allow_persist_l2 = allow;
 }
 
+__global__ void moe_remap_ep_ids_kernel(
+    const int32_t* __restrict__ src_ids,
+    int32_t* __restrict__ dst_ids,
+    int total_slots, int e_start, int e_end)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total_slots) return;
+    int e = src_ids[i];
+    dst_ids[i] = (e >= e_start && e < e_end) ? (e - e_start) : -1;
+}
+
+void launch_moe_remap_ep_ids(
+    const int32_t* src_ids,
+    int32_t* dst_ids,
+    int total_slots,
+    int e_start,
+    int e_end,
+    cudaStream_t stream)
+{
+    if (total_slots <= 0) return;
+    int blocks = (total_slots + 255) / 256;
+    moe_remap_ep_ids_kernel<<<blocks, 256, 0, stream>>>(src_ids, dst_ids, total_slots, e_start, e_end);
+}
+
 void launch_sigmoid_bias_topk(
     const float* logits,
     const float* router_bias,
@@ -4280,6 +4309,9 @@ void launch_moe_mxfp4_latent(
                 g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
                 g_pbuf.d_tc_spans);
 
+            if (E < 512) {
+                NC_CUDA_CHECK(cudaMemsetAsync(gather_idx_scratch, 0xFF, static_cast<size_t>(total_slots) * sizeof(int32_t), stream));
+            }
             moe_prefill_scatter_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                 topk_ids, topk_weights, total_slots, TOP_K, E,
                 g_pbuf.d_cur, gather_idx_scratch, gather_wt_scratch, g_pbuf.d_slot_to_pos);
@@ -4368,6 +4400,9 @@ void launch_moe_mxfp4_latent(
                 g_pbuf.d_tc_spans);
 
             // 2. Parallel scatter + contiguous gather of x_latent
+            if (E < 512) {
+                NC_CUDA_CHECK(cudaMemsetAsync(gather_idx_scratch, 0xFF, static_cast<size_t>(total_slots) * sizeof(int32_t), stream));
+            }
             moe_prefill_scatter_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                 topk_ids, topk_weights, total_slots, TOP_K, E,
                 g_pbuf.d_cur, gather_idx_scratch, gather_wt_scratch, g_pbuf.d_slot_to_pos);
@@ -4455,6 +4490,9 @@ void launch_moe_mxfp4_latent(
             g_pbuf.d_t64, g_pbuf.d_t32, g_pbuf.d_t16);
 
         // 2. Parallel scatter + contiguous gather of x_latent
+        if (E < 512) {
+            NC_CUDA_CHECK(cudaMemsetAsync(gather_idx_scratch, 0xFF, static_cast<size_t>(total_slots) * sizeof(int32_t), stream));
+        }
         moe_prefill_scatter_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
             topk_ids, topk_weights, total_slots, TOP_K, E,
             g_pbuf.d_cur, gather_idx_scratch, gather_wt_scratch, g_pbuf.d_slot_to_pos);

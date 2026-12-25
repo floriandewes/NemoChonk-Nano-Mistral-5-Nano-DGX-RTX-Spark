@@ -109,24 +109,25 @@ __global__ void gdp_causal_conv1d_silu_kernel(
 //
 // Zero global state reloads across all 3 Householder updates AND across all T tokens!
 // ============================================================================
+template <int N_HEADS = 24>
 __global__ void gdp_householder3_recurrent_kernel(
-    const __nv_bfloat16* __restrict__ qkv_conv,   // [T, 16896] = [q(3072) | k(9216) | v(4608)]
-    const __nv_bfloat16* __restrict__ decay_beta, // [T, 96]    = [decay(24) | beta(72)]
-    const __nv_bfloat16* __restrict__ A_log,      // [24]
-    const __nv_bfloat16* __restrict__ dt_bias,    // [24]
-    float* __restrict__ ssm_state,                // [24, 64, 128] FP32
-    float* __restrict__ ssm_snapshots,            // nullable: [T, 24, 64, 128] FP32
-    __nv_bfloat16* __restrict__ out,              // [T, 24, 64]
+    const __nv_bfloat16* __restrict__ qkv_conv,   // [T, N_HEADS*704]
+    const __nv_bfloat16* __restrict__ decay_beta, // [T, N_HEADS*4]
+    const __nv_bfloat16* __restrict__ A_log,      // [N_HEADS]
+    const __nv_bfloat16* __restrict__ dt_bias,    // [N_HEADS]
+    float* __restrict__ ssm_state,                // [N_HEADS, 64, 128] FP32
+    float* __restrict__ ssm_snapshots,            // nullable: [T, N_HEADS, 64, 128] FP32
+    __nv_bfloat16* __restrict__ out,              // [T, N_HEADS, 64]
     int T)
 {
-    constexpr int N_HEADS   = 24;
     constexpr int K_DIM     = 128;
     constexpr int V_DIM     = 64;
     constexpr int H_STEPS   = 3;
-    constexpr int CONV_DIM  = 3072 + 9216 + 4608; // 16896
+    constexpr int CONV_DIM  = N_HEADS * 704;
+    constexpr int DB_STRIDE = N_HEADS * 4;
     constexpr int Q_OFF     = 0;
-    constexpr int K_OFF     = 3072;
-    constexpr int V_OFF     = 3072 + 9216;
+    constexpr int K_OFF     = N_HEADS * K_DIM;
+    constexpr int V_OFF     = N_HEADS * K_DIM * (1 + H_STEPS);
     constexpr float Q_SCALE = 0.08838834764831845f; // 1 / sqrt(128)
     constexpr float L2_EPS  = 1e-6f;
 
@@ -150,7 +151,7 @@ __global__ void gdp_householder3_recurrent_kernel(
 
     for (int t = 0; t < T; ++t) {
         const __nv_bfloat16* tok_qkv = qkv_conv + static_cast<int64_t>(t) * CONV_DIM;
-        const __nv_bfloat16* tok_db  = decay_beta + static_cast<int64_t>(t) * 96;
+        const __nv_bfloat16* tok_db  = decay_beta + static_cast<int64_t>(t) * DB_STRIDE;
 
         // 1. Decay applied ONCE at the beginning of each token (step 0 of Householder)
         float decay_raw = __bfloat162float(tok_db[head]) + dt_b;
@@ -242,31 +243,31 @@ __global__ void gdp_householder3_recurrent_kernel(
 //   Stage 2 (gdp_wy_scan_chunk16_kernel): 96 CTAs (24 heads x 4 v-tiles), S[16,128] on-chip!
 //     16x fewer sequential steps + TF32 Tensor Core GEMMs for U, O, and S_next!
 // ============================================================================
-template <int INV_MODE, bool VEC_IO, bool UBAR_BLK>
+template <int INV_MODE, bool VEC_IO, bool UBAR_BLK, int N_HEADS = 24>
 __launch_bounds__(128, 2)
 __global__ void gdp_wy_prep_chunk16_kernel(
-    const __nv_bfloat16* __restrict__ qkv_conv,   // [T_macro, 16896]
-    const __nv_bfloat16* __restrict__ decay_beta, // [T_macro, 96]
-    const __nv_bfloat16* __restrict__ A_log,      // [24]
-    const __nv_bfloat16* __restrict__ dt_bias,    // [24]
-    float* __restrict__ d_W,                      // [24 * num_chunks, 48, 128]
-    float* __restrict__ d_K_end_T,                // [24 * num_chunks, 128, 48]
-    float* __restrict__ d_U_bar_T,                // !UBAR_BLK: [24*nc, 64, 48] | UBAR_BLK: [24*nc, 4, 48, 16]
-    float* __restrict__ d_Q_dec,                  // [24 * num_chunks, 16, 128]
-    float* __restrict__ d_M_attn,                 // [24 * num_chunks, 16, 48]
-    float* __restrict__ d_g_end,                  // [24 * num_chunks]
+    const __nv_bfloat16* __restrict__ qkv_conv,   // [T_macro, N_HEADS*704]
+    const __nv_bfloat16* __restrict__ decay_beta, // [T_macro, N_HEADS*4]
+    const __nv_bfloat16* __restrict__ A_log,      // [N_HEADS]
+    const __nv_bfloat16* __restrict__ dt_bias,    // [N_HEADS]
+    float* __restrict__ d_W,                      // [N_HEADS * num_chunks, 48, 128]
+    float* __restrict__ d_K_end_T,                // [N_HEADS * num_chunks, 128, 48]
+    float* __restrict__ d_U_bar_T,                // !UBAR_BLK: [N_HEADS*nc, 64, 48] | UBAR_BLK: [N_HEADS*nc, 4, 48, 16]
+    float* __restrict__ d_Q_dec,                  // [N_HEADS * num_chunks, 16, 128]
+    float* __restrict__ d_M_attn,                 // [N_HEADS * num_chunks, 16, 48]
+    float* __restrict__ d_g_end,                  // [N_HEADS * num_chunks]
     int T_macro, int num_chunks)
 {
-    constexpr int N_HEADS   = 24;
     constexpr int K_DIM     = 128;
     constexpr int V_DIM     = 64;
     constexpr int H_STEPS   = 3;
     constexpr int B         = 16;
     constexpr int M         = 48;
-    constexpr int CONV_DIM  = 16896;
+    constexpr int CONV_DIM  = N_HEADS * 704;
+    constexpr int DB_STRIDE = N_HEADS * 4;
     constexpr int Q_OFF     = 0;
-    constexpr int K_OFF     = 3072;
-    constexpr int V_OFF     = 12288;
+    constexpr int K_OFF     = N_HEADS * K_DIM;
+    constexpr int V_OFF     = N_HEADS * K_DIM * (1 + H_STEPS);
     constexpr float Q_SCALE = 0.08838834764831845f; // 1 / sqrt(128)
     constexpr float L2_EPS  = 1e-6f;
 
@@ -301,7 +302,7 @@ __global__ void gdp_wy_prep_chunk16_kernel(
         float acc = 0.0f;
         for (int tau = 0; tau < B; ++tau) {
             if (tau < b_act) {
-                float d_raw = __bfloat162float(decay_beta[static_cast<int64_t>(t0 + tau) * 96 + head]) + dt_b;
+                float d_raw = __bfloat162float(decay_beta[static_cast<int64_t>(t0 + tau) * DB_STRIDE + head]) + dt_b;
                 float sp = (d_raw <= 20.0f) ? log1pf(expf(d_raw)) : d_raw;
                 acc += a_neg_exp * sp;
             }
@@ -313,7 +314,7 @@ __global__ void gdp_wy_prep_chunk16_kernel(
         int tau = tid / 3;
         int hr  = tid - tau * 3;
         if (tau < b_act) {
-            float br = __bfloat162float(decay_beta[static_cast<int64_t>(t0 + tau) * 96 + N_HEADS + head * H_STEPS + hr]);
+            float br = __bfloat162float(decay_beta[static_cast<int64_t>(t0 + tau) * DB_STRIDE + N_HEADS + head * H_STEPS + hr]);
             s_beta[tid] = sigmoidf_fast(br);
         } else {
             s_beta[tid] = 0.0f;
@@ -676,33 +677,34 @@ __global__ void gdp_wy_prep_chunk16_kernel(
 //   - Phase Q/K: Warp 0 = Q (128 ch), Warps 1..3 = K ranks 0..2 (128 ch each, uint2 loads)
 //   - Phase V:   Warps 0..2 = V ranks 0..2 (64 ch each, uint32_t loads) into reused s_K
 // ============================================================================
+template <int N_HEADS = 24>
 __launch_bounds__(128, 2)
 __global__ void gdp_wy_prep_chunk16_fused_conv_kernel(
     const __nv_bfloat16* __restrict__ qkv_in,     // [T_total, in_row_stride]
     int in_row_stride,
-    const __nv_bfloat16* __restrict__ conv_w,     // [16896, 4]
-    const __nv_bfloat16* __restrict__ conv_state, // [16896, 3] (read-only!)
+    const __nv_bfloat16* __restrict__ conv_w,     // [N_HEADS*704, 4]
+    const __nv_bfloat16* __restrict__ conv_state, // [N_HEADS*704, 3] (read-only!)
     int t_off,                                    // macro-chunk global token offset
-    const __nv_bfloat16* __restrict__ decay_beta, // [T_macro, 96]
-    const __nv_bfloat16* __restrict__ A_log,      // [24]
-    const __nv_bfloat16* __restrict__ dt_bias,    // [24]
-    float* __restrict__ d_W,                      // [24 * num_chunks, 48, 128]
-    float* __restrict__ d_K_end_T,                // [24 * num_chunks, 128, 48]
-    float* __restrict__ d_U_bar_T,                // [24 * num_chunks, 64, 48]
-    float* __restrict__ d_Q_dec,                  // [24 * num_chunks, 16, 128]
-    float* __restrict__ d_M_attn,                 // [24 * num_chunks, 16, 48]
-    float* __restrict__ d_g_end,                  // [24 * num_chunks]
+    const __nv_bfloat16* __restrict__ decay_beta, // [T_macro, N_HEADS*4]
+    const __nv_bfloat16* __restrict__ A_log,      // [N_HEADS]
+    const __nv_bfloat16* __restrict__ dt_bias,    // [N_HEADS]
+    float* __restrict__ d_W,                      // [N_HEADS * num_chunks, 48, 128]
+    float* __restrict__ d_K_end_T,                // [N_HEADS * num_chunks, 128, 48]
+    float* __restrict__ d_U_bar_T,                // [N_HEADS * num_chunks, 64, 48]
+    float* __restrict__ d_Q_dec,                  // [N_HEADS * num_chunks, 16, 128]
+    float* __restrict__ d_M_attn,                 // [N_HEADS * num_chunks, 16, 48]
+    float* __restrict__ d_g_end,                  // [N_HEADS * num_chunks]
     int T_macro, int num_chunks)
 {
-    constexpr int N_HEADS   = 24;
     constexpr int K_DIM     = 128;
     constexpr int V_DIM     = 64;
     constexpr int H_STEPS   = 3;
     constexpr int B         = 16;
     constexpr int M         = 48;
+    constexpr int DB_STRIDE = N_HEADS * 4;
     constexpr int Q_OFF     = 0;
-    constexpr int K_OFF     = 3072;
-    constexpr int V_OFF     = 12288;
+    constexpr int K_OFF     = N_HEADS * K_DIM;
+    constexpr int V_OFF     = N_HEADS * K_DIM * (1 + H_STEPS);
     constexpr float Q_SCALE = 0.08838834764831845f;
     constexpr float L2_EPS  = 1e-6f;
 
@@ -738,7 +740,7 @@ __global__ void gdp_wy_prep_chunk16_fused_conv_kernel(
         float acc = 0.0f;
         for (int tau = 0; tau < B; ++tau) {
             if (tau < b_act) {
-                float d_raw = __bfloat162float(decay_beta[static_cast<int64_t>(t0 + tau) * 96 + head]) + dt_b;
+                float d_raw = __bfloat162float(decay_beta[static_cast<int64_t>(t0 + tau) * DB_STRIDE + head]) + dt_b;
                 float sp = (d_raw <= 20.0f) ? log1pf(expf(d_raw)) : d_raw;
                 acc += a_neg_exp * sp;
             }
@@ -750,7 +752,7 @@ __global__ void gdp_wy_prep_chunk16_fused_conv_kernel(
         int tau = tid / 3;
         int hr  = tid - tau * 3;
         if (tau < b_act) {
-            float br = __bfloat162float(decay_beta[static_cast<int64_t>(t0 + tau) * 96 + N_HEADS + head * H_STEPS + hr]);
+            float br = __bfloat162float(decay_beta[static_cast<int64_t>(t0 + tau) * DB_STRIDE + N_HEADS + head * H_STEPS + hr]);
             s_beta[tid] = sigmoidf_fast(br);
         } else {
             s_beta[tid] = 0.0f;
@@ -1102,18 +1104,18 @@ __global__ void gdp_update_conv_state_epilogue_kernel(
     st[2] = qkv_in[static_cast<int64_t>(T - 1) * in_row_stride + c];
 }
 
+template <int N_HEADS = 24>
 __global__ void gdp_wy_scan_chunk16_kernel(
-    const float* __restrict__ d_W,        // [24 * num_chunks, 48, 128]
-    const float* __restrict__ d_K_end_T,  // [24 * num_chunks, 128, 48]
-    const float* __restrict__ d_U_bar_T,  // [24 * num_chunks, 64, 48]
-    const float* __restrict__ d_Q_dec,    // [24 * num_chunks, 16, 128]
-    const float* __restrict__ d_M_attn,   // [24 * num_chunks, 16, 48]
-    const float* __restrict__ d_g_end,    // [24 * num_chunks]
-    float* __restrict__ ssm_state,        // [24, 64, 128]
-    __nv_bfloat16* __restrict__ out,      // [T_macro, 24, 64]
+    const float* __restrict__ d_W,        // [N_HEADS * num_chunks, 48, 128]
+    const float* __restrict__ d_K_end_T,  // [N_HEADS * num_chunks, 128, 48]
+    const float* __restrict__ d_U_bar_T,  // [N_HEADS * num_chunks, 64, 48]
+    const float* __restrict__ d_Q_dec,    // [N_HEADS * num_chunks, 16, 128]
+    const float* __restrict__ d_M_attn,   // [N_HEADS * num_chunks, 16, 48]
+    const float* __restrict__ d_g_end,    // [N_HEADS * num_chunks]
+    float* __restrict__ ssm_state,        // [N_HEADS, 64, 128]
+    __nv_bfloat16* __restrict__ out,      // [T_macro, N_HEADS, 64]
     int T_macro, int num_chunks)
 {
-    constexpr int N_HEADS = 24;
     constexpr int K_DIM   = 128;
     constexpr int V_DIM   = 64;
     constexpr int B       = 16;
@@ -1333,20 +1335,19 @@ __global__ void gdp_wy_scan_chunk16_kernel(
 // Phase 1: Warps 0..5 run Step A (U_T = U_bar_T - S x W^T, 16 K-steps) while Warps 6..7 run Step B1 (S x Q_dec^T, 16 K-steps)
 // Phase 2: All 8 warps run Step C (2 tiles/warp = 12 K-steps) while Warps 6..7 run Step B2 (U_T x M_attn^T + s_O -> BF16 out)
 // Bitwise-identical per-MMA accumulation order for BOTH BF16 output and persistent FP32 ssm_state!
-template <int UBAR_MODE>
+template <int UBAR_MODE, int N_HEADS = 24>
 __launch_bounds__(256, 2)
 __global__ void gdp_wy_scan_chunk16_8w_kernel(
-    const float* __restrict__ d_W,        // [24 * num_chunks, 48, 128]
-    const float* __restrict__ d_K_end_T,  // [24 * num_chunks, 128, 48]
-    const float* __restrict__ d_U_bar_T,  // U0/U1: [24*nc, 64, 48] | U2: [24*nc, 4, 48, 16]
-    const float* __restrict__ d_Q_dec,    // [24 * num_chunks, 16, 128]
-    const float* __restrict__ d_M_attn,   // [24 * num_chunks, 16, 48]
-    const float* __restrict__ d_g_end,    // [24 * num_chunks]
-    float* __restrict__ ssm_state,        // [24, 64, 128]
-    __nv_bfloat16* __restrict__ out,      // [T_macro, 24, 64]
+    const float* __restrict__ d_W,        // [N_HEADS * num_chunks, 48, 128]
+    const float* __restrict__ d_K_end_T,  // [N_HEADS * num_chunks, 128, 48]
+    const float* __restrict__ d_U_bar_T,  // U0/U1: [N_HEADS*nc, 64, 48] | U2: [N_HEADS*nc, 4, 48, 16]
+    const float* __restrict__ d_Q_dec,    // [N_HEADS * num_chunks, 16, 128]
+    const float* __restrict__ d_M_attn,   // [N_HEADS * num_chunks, 16, 48]
+    const float* __restrict__ d_g_end,    // [N_HEADS * num_chunks]
+    float* __restrict__ ssm_state,        // [N_HEADS, 64, 128]
+    __nv_bfloat16* __restrict__ out,      // [T_macro, N_HEADS, 64]
     int T_macro, int num_chunks)
 {
-    constexpr int N_HEADS = 24;
     constexpr int K_DIM   = 128;
     constexpr int V_DIM   = 64;
     constexpr int B       = 16;
@@ -1771,15 +1772,20 @@ struct GdpWyWorkspaceV4 {
             d_Q_dec   = reinterpret_cast<float*>(slab + off); off += sz_Q;
             d_M_attn  = reinterpret_cast<float*>(slab + off); off += sz_M;
             d_g_end   = reinterpret_cast<float*>(slab + off); off += sz_g;
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<0, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<1, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<1, true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<2, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<2, true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel,       cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_scan_chunk16_kernel,                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<0>,            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<1>,            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<0, false, false, 24>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<1, false, false, 24>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<1, true,  false, 24>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<2, false, false, 24>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<2, true,  false, 24>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel<24>,       cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_kernel<24>,                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<0, 24>,            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<1, 24>,            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<2, true,  false, 12>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel<12>,       cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_kernel<12>,                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<0, 12>,            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<1, 12>,            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         }
     }
 };
@@ -1804,7 +1810,8 @@ void launch_gdp_fused_conv_wy(
     int T,
     cudaStream_t stream,
     int macro_chunks_override,
-    int persist_l2_override)
+    int persist_l2_override,
+    int n_heads)
 {
     if (T <= 0) return;
     g_wy_v4.ensure();
@@ -1833,13 +1840,13 @@ void launch_gdp_fused_conv_wy(
     }
     if (macro_chunks > GdpWyWorkspaceV4::MAX_CHUNKS_MACRO) macro_chunks = GdpWyWorkspaceV4::MAX_CHUNKS_MACRO;
 
-    constexpr int N_HEADS = GdpWyWorkspaceV4::N_HEADS;
-    constexpr int V_DIM   = GdpWyWorkspaceV4::V_DIM;
-    constexpr int B       = GdpWyWorkspaceV4::B;
+    const int nh = (n_heads == 12) ? 12 : 24;
+    constexpr int V_DIM = GdpWyWorkspaceV4::V_DIM;
+    constexpr int B     = GdpWyWorkspaceV4::B;
     const int T_MACRO_MAX = macro_chunks * B;
 
     auto align256 = [](size_t x) { return (x + 255ULL) & ~255ULL; };
-    const int act_chunks = N_HEADS * macro_chunks;
+    const int act_chunks = nh * macro_chunks;
     size_t sz_W = align256(static_cast<size_t>(act_chunks) * 48 * 128 * sizeof(float));
     size_t sz_K = align256(static_cast<size_t>(act_chunks) * 128 * 48 * sizeof(float));
     size_t sz_U = align256(static_cast<size_t>(act_chunks) * 64 * 48 * sizeof(float));
@@ -1875,21 +1882,28 @@ void launch_gdp_fused_conv_wy(
     for (int t_off = 0; t_off < T; t_off += T_MACRO_MAX) {
         int t_macro = (T - t_off < T_MACRO_MAX) ? (T - t_off) : T_MACRO_MAX;
         int n_chunks = (t_macro + B - 1) / B;
-        const __nv_bfloat16* db_sub = decay_beta + static_cast<int64_t>(t_off) * 96;
-        __nv_bfloat16* out_sub      = out + static_cast<int64_t>(t_off) * (N_HEADS * V_DIM);
+        const __nv_bfloat16* db_sub = decay_beta + static_cast<int64_t>(t_off) * (nh * 4);
+        __nv_bfloat16* out_sub      = out + static_cast<int64_t>(t_off) * (nh * V_DIM);
 
-        gdp_wy_prep_chunk16_fused_conv_kernel<<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
-            qkv_in, in_row_stride, conv_w, conv_state, t_off,
-            db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks);
-
-        gdp_wy_scan_chunk16_8w_kernel<1><<<dim3(N_HEADS, 4), 256, 0, stream>>>(
-            p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
+        if (nh == 12) {
+            gdp_wy_prep_chunk16_fused_conv_kernel<12><<<dim3(n_chunks, 12), 128, 0, stream>>>(
+                qkv_in, in_row_stride, conv_w, conv_state, t_off,
+                db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks);
+            gdp_wy_scan_chunk16_8w_kernel<1, 12><<<dim3(12, 4), 256, 0, stream>>>(
+                p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
+        } else {
+            gdp_wy_prep_chunk16_fused_conv_kernel<24><<<dim3(n_chunks, 24), 128, 0, stream>>>(
+                qkv_in, in_row_stride, conv_w, conv_state, t_off,
+                db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks);
+            gdp_wy_scan_chunk16_8w_kernel<1, 24><<<dim3(24, 4), 256, 0, stream>>>(
+                p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
+        }
     }
 
     // Update persistent conv_state[:, 0..2] AFTER all macro-chunks have finished reading it (zero R/W hazard!)
-    constexpr int CONV_DIM = SequenceState::CONV_DIM;
-    gdp_update_conv_state_epilogue_kernel<<<(CONV_DIM + 255) / 256, 256, 0, stream>>>(
-        qkv_in, in_row_stride, conv_state, T, CONV_DIM);
+    const int conv_dim = nh * 704;
+    gdp_update_conv_state_epilogue_kernel<<<(conv_dim + 255) / 256, 256, 0, stream>>>(
+        qkv_in, in_row_stride, conv_state, T, conv_dim);
 
     if (set_persist) {
         cudaStreamAttrValue attr{};
@@ -1900,7 +1914,8 @@ void launch_gdp_fused_conv_wy(
 
 namespace {
 
-void dispatch_gdp_wy_impl(
+template <int N_HEADS>
+void dispatch_gdp_wy_impl_t(
     const __nv_bfloat16* qkv_conv,
     const __nv_bfloat16* decay_beta,
     const __nv_bfloat16* A_log,
@@ -1917,18 +1932,15 @@ void dispatch_gdp_wy_impl(
     bool use_persist_l2 = false)
 {
     g_wy_v4.ensure();
-    constexpr int N_HEADS = GdpWyWorkspaceV4::N_HEADS;
-    constexpr int V_DIM   = GdpWyWorkspaceV4::V_DIM;
-    constexpr int B       = GdpWyWorkspaceV4::B;
+    constexpr int V_DIM = GdpWyWorkspaceV4::V_DIM;
+    constexpr int B     = GdpWyWorkspaceV4::B;
     int macro_chunks = macro_chunks_override;
     if (macro_chunks <= 0) {
-        // M8 (13.31 MiB) fits 16 MiB persisting L2; without persisting L2, M4 (6.66 MiB) stays naturally L2-resident.
         macro_chunks = (use_persist_l2 && g_wy_v4.has_persist) ? GdpWyWorkspaceV4::MAX_CHUNKS_MACRO : 4;
     }
     if (macro_chunks > GdpWyWorkspaceV4::MAX_CHUNKS_MACRO) macro_chunks = GdpWyWorkspaceV4::MAX_CHUNKS_MACRO;
     const int T_MACRO_MAX = macro_chunks * B;
 
-    // Pack buffers tightly for active macro_chunks so persisting window covers 100% of active bytes!
     auto align256 = [](size_t x) { return (x + 255ULL) & ~255ULL; };
     const int act_chunks = N_HEADS * macro_chunks;
     size_t sz_W = align256(static_cast<size_t>(act_chunks) * 48 * 128 * sizeof(float));
@@ -1969,39 +1981,39 @@ void dispatch_gdp_wy_impl(
         int t_macro = (T - t_off < T_MACRO_MAX) ? (T - t_off) : T_MACRO_MAX;
         int n_chunks = (t_macro + B - 1) / B;
 
-        const __nv_bfloat16* qkv_sub = qkv_conv + static_cast<int64_t>(t_off) * 16896;
-        const __nv_bfloat16* db_sub  = decay_beta + static_cast<int64_t>(t_off) * 96;
+        const __nv_bfloat16* qkv_sub = qkv_conv + static_cast<int64_t>(t_off) * (N_HEADS * 704);
+        const __nv_bfloat16* db_sub  = decay_beta + static_cast<int64_t>(t_off) * (N_HEADS * 4);
         __nv_bfloat16* out_sub       = out + static_cast<int64_t>(t_off) * (N_HEADS * V_DIM);
 
         if (inv_mode == 2) {
             if (vec_io) {
-                gdp_wy_prep_chunk16_kernel<2, true, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
+                gdp_wy_prep_chunk16_kernel<2, true, false, N_HEADS><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
                     qkv_sub, db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks);
             } else {
-                gdp_wy_prep_chunk16_kernel<2, false, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
+                gdp_wy_prep_chunk16_kernel<2, false, false, N_HEADS><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
                     qkv_sub, db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks);
             }
         } else if (inv_mode == 1) {
             if (vec_io) {
-                gdp_wy_prep_chunk16_kernel<1, true, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
+                gdp_wy_prep_chunk16_kernel<1, true, false, N_HEADS><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
                     qkv_sub, db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks);
             } else {
-                gdp_wy_prep_chunk16_kernel<1, false, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
+                gdp_wy_prep_chunk16_kernel<1, false, false, N_HEADS><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
                     qkv_sub, db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks);
             }
         } else {
-            gdp_wy_prep_chunk16_kernel<0, false, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
+            gdp_wy_prep_chunk16_kernel<0, false, false, N_HEADS><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
                 qkv_sub, db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks);
         }
 
         if (!use_8w_scan) {
-            gdp_wy_scan_chunk16_kernel<<<dim3(N_HEADS, 4), 128, 0, stream>>>(
+            gdp_wy_scan_chunk16_kernel<N_HEADS><<<dim3(N_HEADS, 4), 128, 0, stream>>>(
                 p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
         } else if (eff_ubar == 1) {
-            gdp_wy_scan_chunk16_8w_kernel<1><<<dim3(N_HEADS, 4), 256, 0, stream>>>(
+            gdp_wy_scan_chunk16_8w_kernel<1, N_HEADS><<<dim3(N_HEADS, 4), 256, 0, stream>>>(
                 p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
         } else {
-            gdp_wy_scan_chunk16_8w_kernel<0><<<dim3(N_HEADS, 4), 256, 0, stream>>>(
+            gdp_wy_scan_chunk16_8w_kernel<0, N_HEADS><<<dim3(N_HEADS, 4), 256, 0, stream>>>(
                 p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
         }
     }
@@ -2010,6 +2022,34 @@ void dispatch_gdp_wy_impl(
         cudaStreamAttrValue attr{};
         attr.accessPolicyWindow.num_bytes = 0;
         cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+    }
+}
+
+void dispatch_gdp_wy_impl(
+    const __nv_bfloat16* qkv_conv,
+    const __nv_bfloat16* decay_beta,
+    const __nv_bfloat16* A_log,
+    const __nv_bfloat16* dt_bias,
+    float* ssm_state,
+    __nv_bfloat16* out,
+    int T,
+    bool use_8w_scan,
+    int inv_mode,
+    bool vec_io,
+    int ubar_mode,
+    cudaStream_t stream,
+    int macro_chunks_override = 0,
+    bool use_persist_l2 = false,
+    int n_heads = 24)
+{
+    if (n_heads == 12) {
+        dispatch_gdp_wy_impl_t<12>(qkv_conv, decay_beta, A_log, dt_bias, ssm_state, out, T,
+                                   use_8w_scan, inv_mode, vec_io, ubar_mode, stream,
+                                   macro_chunks_override, use_persist_l2);
+    } else {
+        dispatch_gdp_wy_impl_t<24>(qkv_conv, decay_beta, A_log, dt_bias, ssm_state, out, T,
+                                   use_8w_scan, inv_mode, vec_io, ubar_mode, stream,
+                                   macro_chunks_override, use_persist_l2);
     }
 }
 } // namespace
@@ -2023,11 +2063,11 @@ void launch_gdp_householder3_recurrent(
     float* ssm_snapshots,
     __nv_bfloat16* out,
     int T,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    int n_heads)
 {
     if (T <= 0) return;
 
-    // P1.3 / P2 / Round 4 Bet 1: Exact Chunkwise Rank-3 Householder WY TF32 Tensor Core prefill path!
     if (T >= 32 && ssm_snapshots == nullptr) {
         static const bool env_use_8w_scan = []() {
             const char* e = std::getenv("NC_GDP_WY_SCAN");
@@ -2046,7 +2086,7 @@ void launch_gdp_householder3_recurrent(
                 if (std::strcmp(ep, "reference") == 0 || std::strcmp(ep, "0") == 0) return 0;
                 if (std::strcmp(ep, "columns") == 0) return 1;
             }
-            return 2; // Round 4 Bet 1A: column-packed 1-warp/col right-looking exact inverse
+            return 2;
         }();
         static const bool env_vec_io = []() {
             const char* e = std::getenv("NC_GDP_WY_IO");
@@ -2055,19 +2095,17 @@ void launch_gdp_householder3_recurrent(
         }();
         static const int env_ubar_mode = []() {
             const char* e = std::getenv("NC_GDP_WY_UBAR");
-            if (!e) return 1; // U1 float2 scan loads (strictly beat U2 on GB10!)
+            if (!e) return 1;
             if (std::strcmp(e, "legacy") == 0 || std::strcmp(e, "0") == 0) return 0;
             return 1;
         }();
         static const int env_macro_chunks = []() {
             const char* e = std::getenv("NC_GDP_WY_MACRO");
-            return e ? std::atoi(e) : 0; // 0 = auto (M4 on GB10 6.65 MiB L2-hot, M8 on RTX PRO 6000)
+            return e ? std::atoi(e) : 0;
         }();
         static const bool env_persist_l2 = []() {
             const char* e = std::getenv("NC_GDP_WY_PERSIST");
             if (e) return std::atoi(e) != 0;
-            // On 24 MiB L2 (GB10), reserving 16 MiB persisting L2 wins hugely on Track B (MXFP8+QMMA)
-            // but starves Track A BF16 dense/MoE GEMMs. Only auto-enable on Track B or >=48 MiB L2 GPUs!
             int dev = 0;
             cudaDeviceProp prop{};
             if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
@@ -2082,13 +2120,19 @@ void launch_gdp_householder3_recurrent(
         dispatch_gdp_wy_impl(
             qkv_conv, decay_beta, A_log, dt_bias, ssm_state, out, T,
             env_use_8w_scan, env_inv_mode, env_vec_io, env_ubar_mode, stream,
-            env_macro_chunks, env_persist_l2);
+            env_macro_chunks, env_persist_l2, n_heads);
         return;
     }
 
-    dim3 grid(24, 4);
-    gdp_householder3_recurrent_kernel<<<grid, 256, 0, stream>>>(
-        qkv_conv, decay_beta, A_log, dt_bias, ssm_state, ssm_snapshots, out, T);
+    if (n_heads == 12) {
+        dim3 grid(12, 4);
+        gdp_householder3_recurrent_kernel<12><<<grid, 256, 0, stream>>>(
+            qkv_conv, decay_beta, A_log, dt_bias, ssm_state, ssm_snapshots, out, T);
+    } else {
+        dim3 grid(24, 4);
+        gdp_householder3_recurrent_kernel<24><<<grid, 256, 0, stream>>>(
+            qkv_conv, decay_beta, A_log, dt_bias, ssm_state, ssm_snapshots, out, T);
+    }
 }
 
 void launch_gdp_householder3_wy_explicit(
@@ -2256,8 +2300,9 @@ __device__ __forceinline__ void gdp_causal_conv1d_silu_lanes_impl(
     int wr   = batch.write_ring[l];
     __nv_bfloat16* ring = batch.conv_ring[l];
 
-    constexpr size_t SLAB_STRIDE = 32ULL * SequenceState::CONV_LAYER_ELEMS;
-    const size_t layer_off = static_cast<size_t>(gdp_idx) * SequenceState::CONV_LAYER_ELEMS + static_cast<size_t>(c) * 3;
+    const size_t conv_layer_elems = static_cast<size_t>(conv_dim) * SequenceState::CONV_HIST;
+    const size_t SLAB_STRIDE = 32ULL * conv_layer_elems;
+    const size_t layer_off = static_cast<size_t>(gdp_idx) * conv_layer_elems + static_cast<size_t>(c) * 3;
 
     const __nv_bfloat16* w = conv_w + static_cast<int64_t>(c) * 4;
     float w0 = __bfloat162float(w[0]);
@@ -2320,6 +2365,7 @@ __global__ void gdp_causal_conv1d_silu_lanes_dev_kernel(
 //   - Next step replays ONLY pending_tau = committed_count - 1 (0..3, E=0.836 at C=4!) via exact
 //     zero-reduction FP32 rank-one FMA (0 bit diffs vs full 5-slot ring, saves 173-262 MiB/step
 //     and 343.4 MiB VRAM across 4 slots)!
+template <int N_HEADS = 24>
 __device__ __forceinline__ void gdp_householder3_recurrent_lanes_impl(
     const __nv_bfloat16* __restrict__ qkv_conv,
     const __nv_bfloat16* __restrict__ decay_beta,
@@ -2329,19 +2375,20 @@ __device__ __forceinline__ void gdp_householder3_recurrent_lanes_impl(
     int gdp_idx,
     __nv_bfloat16* __restrict__ out)
 {
-    constexpr int N_HEADS   = 24;
     constexpr int K_DIM     = 128;
     constexpr int V_DIM     = 64;
     constexpr int H_STEPS   = 3;
-    constexpr int CONV_DIM  = 3072 + 9216 + 4608;
+    constexpr int CONV_DIM  = N_HEADS * 704;
+    constexpr int DB_STRIDE = N_HEADS * 4;
     constexpr int Q_OFF     = 0;
-    constexpr int K_OFF     = 3072;
-    constexpr int V_OFF     = 3072 + 9216;
+    constexpr int K_OFF     = N_HEADS * K_DIM;
+    constexpr int V_OFF     = N_HEADS * K_DIM * (1 + H_STEPS);
     constexpr float Q_SCALE = 0.08838834764831845f;
     constexpr float L2_EPS  = 1e-6f;
-    constexpr size_t REPLAY_LAYER = SequenceState::SSM_REPLAY_LAYER_FLOATS;
-    constexpr size_t REPLAY_BANK  = SequenceState::SSM_REPLAY_BANK_FLOATS;
-    constexpr size_t DV_OFF       = 24ULL + 24ULL * 3ULL * 128ULL; // 9240
+    constexpr size_t SSM_LAYER    = static_cast<size_t>(N_HEADS) * V_DIM * K_DIM;
+    constexpr size_t REPLAY_LAYER = static_cast<size_t>(N_HEADS) * (1ULL + 3ULL * K_DIM + 3ULL * V_DIM);
+    constexpr size_t REPLAY_BANK  = static_cast<size_t>(SequenceState::GDP_SPEC_MAX) * 32ULL * REPLAY_LAYER;
+    constexpr size_t DV_OFF       = static_cast<size_t>(N_HEADS) + static_cast<size_t>(N_HEADS) * 3ULL * K_DIM;
 
     int l = blockIdx.z;
     if (l >= batch.num_lanes) return;
@@ -2365,7 +2412,7 @@ __device__ __forceinline__ void gdp_householder3_recurrent_lanes_impl(
     float a_neg_exp = -expf(__bfloat162float(A_log[head]));
     float dt_b      = __bfloat162float(dt_bias[head]);
 
-    size_t layer_base = static_cast<size_t>(gdp_idx) * SequenceState::SSM_LAYER_ELEMS;
+    size_t layer_base = static_cast<size_t>(gdp_idx) * SSM_LAYER;
     size_t off0 = layer_base + static_cast<size_t>((head * V_DIM + v0) * K_DIM + k_base);
     size_t off1 = layer_base + static_cast<size_t>((head * V_DIM + v1) * K_DIM + k_base);
 
@@ -2384,7 +2431,7 @@ __device__ __forceinline__ void gdp_householder3_recurrent_lanes_impl(
             st1.x *= g_exp; st1.y *= g_exp; st1.z *= g_exp; st1.w *= g_exp;
             #pragma unroll
             for (int r = 0; r < H_STEPS; ++r) {
-                float4 kv = *reinterpret_cast<const float4*>(rec + 24ULL + static_cast<size_t>(head * H_STEPS + r) * K_DIM + k_base);
+                float4 kv = *reinterpret_cast<const float4*>(rec + static_cast<size_t>(N_HEADS) + static_cast<size_t>(head * H_STEPS + r) * K_DIM + k_base);
                 float2 dv = *reinterpret_cast<const float2*>(rec + DV_OFF + static_cast<size_t>(head * H_STEPS + r) * V_DIM + v0);
                 st0.x = fmaf(dv.x, kv.x, st0.x);
                 st0.y = fmaf(dv.x, kv.y, st0.y);
@@ -2405,7 +2452,7 @@ __device__ __forceinline__ void gdp_householder3_recurrent_lanes_impl(
     for (int t = 0; t < T; ++t) {
         int r_abs = row0 + t;
         const __nv_bfloat16* tok_qkv = qkv_conv + static_cast<int64_t>(r_abs) * CONV_DIM;
-        const __nv_bfloat16* tok_db  = decay_beta + static_cast<int64_t>(r_abs) * 96;
+        const __nv_bfloat16* tok_db  = decay_beta + static_cast<int64_t>(r_abs) * DB_STRIDE;
 
         float decay_raw = __bfloat162float(tok_db[head]) + dt_b;
         float sp = (decay_raw <= 20.0f) ? log1pf(expf(decay_raw)) : decay_raw;
@@ -2456,7 +2503,7 @@ __device__ __forceinline__ void gdp_householder3_recurrent_lanes_impl(
 
             if (wrec != nullptr) {
                 if (write_k_owner) {
-                    *reinterpret_cast<float4*>(wrec + 24ULL + static_cast<size_t>(head * H_STEPS + r) * K_DIM + k_base) =
+                    *reinterpret_cast<float4*>(wrec + static_cast<size_t>(N_HEADS) + static_cast<size_t>(head * H_STEPS + r) * K_DIM + k_base) =
                         make_float4(k0, k1, k2, k3);
                 }
                 if (lane == 0) {
@@ -2485,7 +2532,6 @@ __device__ __forceinline__ void gdp_householder3_recurrent_lanes_impl(
             o_row[v1] = __float2bfloat16(o1);
         }
 
-        // Anchor-write ONCE immediately after row t=0 (proven always committed!)
         if (wr && t == 0) {
             *s_ptr0 = st0;
             *s_ptr1 = st1;
@@ -2498,8 +2544,7 @@ __device__ __forceinline__ void gdp_householder3_recurrent_lanes_impl(
     }
 }
 
-// All-32-layer canonical SSM flush kernel: folds pending_tau (1..3) B1 records into ssm_anchor
-// strictly before save_checkpoint() or any non-lanes forward_trunk() transition!
+template <int N_HEADS = 24>
 __global__ void gdp_flush_pending_ssm_kernel(
     float* __restrict__ ssm_anchor,
     const float* __restrict__ ssm_replay,
@@ -2509,9 +2554,10 @@ __global__ void gdp_flush_pending_ssm_kernel(
     constexpr int V_DIM   = 64;
     constexpr int K_DIM   = 128;
     constexpr int H_STEPS = 3;
-    constexpr size_t REPLAY_LAYER = SequenceState::SSM_REPLAY_LAYER_FLOATS;
-    constexpr size_t REPLAY_BANK  = SequenceState::SSM_REPLAY_BANK_FLOATS;
-    constexpr size_t DV_OFF       = 24ULL + 24ULL * 3ULL * 128ULL;
+    constexpr size_t SSM_LAYER    = static_cast<size_t>(N_HEADS) * V_DIM * K_DIM;
+    constexpr size_t REPLAY_LAYER = static_cast<size_t>(N_HEADS) * (1ULL + 3ULL * K_DIM + 3ULL * V_DIM);
+    constexpr size_t REPLAY_BANK  = static_cast<size_t>(SequenceState::GDP_SPEC_MAX) * 32ULL * REPLAY_LAYER;
+    constexpr size_t DV_OFF       = static_cast<size_t>(N_HEADS) + static_cast<size_t>(N_HEADS) * 3ULL * K_DIM;
 
     int head    = blockIdx.x;
     int v_tile  = blockIdx.y;
@@ -2523,7 +2569,7 @@ __global__ void gdp_flush_pending_ssm_kernel(
     int v1 = v0 + 1;
     int k_base = lane * 4;
 
-    size_t layer_base = static_cast<size_t>(gdp_idx) * SequenceState::SSM_LAYER_ELEMS;
+    size_t layer_base = static_cast<size_t>(gdp_idx) * SSM_LAYER;
     size_t off0 = layer_base + static_cast<size_t>((head * V_DIM + v0) * K_DIM + k_base);
     size_t off1 = layer_base + static_cast<size_t>((head * V_DIM + v1) * K_DIM + k_base);
 
@@ -2540,7 +2586,7 @@ __global__ void gdp_flush_pending_ssm_kernel(
         st1.x *= g_exp; st1.y *= g_exp; st1.z *= g_exp; st1.w *= g_exp;
         #pragma unroll
         for (int r = 0; r < H_STEPS; ++r) {
-            float4 kv = *reinterpret_cast<const float4*>(rec + 24ULL + static_cast<size_t>(head * H_STEPS + r) * K_DIM + k_base);
+            float4 kv = *reinterpret_cast<const float4*>(rec + static_cast<size_t>(N_HEADS) + static_cast<size_t>(head * H_STEPS + r) * K_DIM + k_base);
             float2 dv = *reinterpret_cast<const float2*>(rec + DV_OFF + static_cast<size_t>(head * H_STEPS + r) * V_DIM + v0);
             st0.x = fmaf(dv.x, kv.x, st0.x);
             st0.y = fmaf(dv.x, kv.y, st0.y);
@@ -2557,20 +2603,22 @@ __global__ void gdp_flush_pending_ssm_kernel(
     *s_ptr1 = st1;
 }
 
+template <int N_HEADS = 24>
 __global__ void gdp_householder3_recurrent_lanes_kernel(
     const __nv_bfloat16* __restrict__ qkv_conv, const __nv_bfloat16* __restrict__ decay_beta,
     const __nv_bfloat16* __restrict__ A_log, const __nv_bfloat16* __restrict__ dt_bias,
     GdpRingLaneBatch batch, int gdp_idx, __nv_bfloat16* __restrict__ out)
 {
-    gdp_householder3_recurrent_lanes_impl(qkv_conv, decay_beta, A_log, dt_bias, batch, gdp_idx, out);
+    gdp_householder3_recurrent_lanes_impl<N_HEADS>(qkv_conv, decay_beta, A_log, dt_bias, batch, gdp_idx, out);
 }
 
+template <int N_HEADS = 24>
 __global__ void gdp_householder3_recurrent_lanes_dev_kernel(
     const __nv_bfloat16* __restrict__ qkv_conv, const __nv_bfloat16* __restrict__ decay_beta,
     const __nv_bfloat16* __restrict__ A_log, const __nv_bfloat16* __restrict__ dt_bias,
     const GdpRingLaneBatch* __restrict__ d_batch, int gdp_idx, __nv_bfloat16* __restrict__ out)
 {
-    gdp_householder3_recurrent_lanes_impl(qkv_conv, decay_beta, A_log, dt_bias, *d_batch, gdp_idx, out);
+    gdp_householder3_recurrent_lanes_impl<N_HEADS>(qkv_conv, decay_beta, A_log, dt_bias, *d_batch, gdp_idx, out);
 }
 
 } // namespace
@@ -2600,12 +2648,19 @@ void launch_gdp_householder3_recurrent_lanes(
     const GdpRingLaneBatch& batch,
     int gdp_idx,
     __nv_bfloat16* out,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    int n_heads)
 {
     if (batch.num_lanes <= 0) return;
-    dim3 grid(24, 4, batch.num_lanes);
-    gdp_householder3_recurrent_lanes_kernel<<<grid, 256, 0, stream>>>(
-        qkv_conv, decay_beta, A_log, dt_bias, batch, gdp_idx, out);
+    if (n_heads == 12) {
+        dim3 grid(12, 4, batch.num_lanes);
+        gdp_householder3_recurrent_lanes_kernel<12><<<grid, 256, 0, stream>>>(
+            qkv_conv, decay_beta, A_log, dt_bias, batch, gdp_idx, out);
+    } else {
+        dim3 grid(24, 4, batch.num_lanes);
+        gdp_householder3_recurrent_lanes_kernel<24><<<grid, 256, 0, stream>>>(
+            qkv_conv, decay_beta, A_log, dt_bias, batch, gdp_idx, out);
+    }
 }
 
 void launch_gdp_causal_conv1d_silu_lanes_dev(
@@ -2635,12 +2690,19 @@ void launch_gdp_householder3_recurrent_lanes_dev(
     int num_lanes,
     int gdp_idx,
     __nv_bfloat16* out,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    int n_heads)
 {
     if (num_lanes <= 0) return;
-    dim3 grid(24, 4, num_lanes);
-    gdp_householder3_recurrent_lanes_dev_kernel<<<grid, 256, 0, stream>>>(
-        qkv_conv, decay_beta, A_log, dt_bias, d_batch, gdp_idx, out);
+    if (n_heads == 12) {
+        dim3 grid(12, 4, num_lanes);
+        gdp_householder3_recurrent_lanes_dev_kernel<12><<<grid, 256, 0, stream>>>(
+            qkv_conv, decay_beta, A_log, dt_bias, d_batch, gdp_idx, out);
+    } else {
+        dim3 grid(24, 4, num_lanes);
+        gdp_householder3_recurrent_lanes_dev_kernel<24><<<grid, 256, 0, stream>>>(
+            qkv_conv, decay_beta, A_log, dt_bias, d_batch, gdp_idx, out);
+    }
 }
 
 void launch_gdp_flush_pending_ssm(
@@ -2648,11 +2710,17 @@ void launch_gdp_flush_pending_ssm(
     const float* ssm_replay,
     int read_bank,
     int pending_tau,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    int n_heads)
 {
     if (pending_tau <= 0 || ssm_anchor == nullptr || ssm_replay == nullptr) return;
-    dim3 grid(24, 4, 32);
-    gdp_flush_pending_ssm_kernel<<<grid, 256, 0, stream>>>(ssm_anchor, ssm_replay, read_bank, pending_tau);
+    if (n_heads == 12) {
+        dim3 grid(12, 4, 32);
+        gdp_flush_pending_ssm_kernel<12><<<grid, 256, 0, stream>>>(ssm_anchor, ssm_replay, read_bank, pending_tau);
+    } else {
+        dim3 grid(24, 4, 32);
+        gdp_flush_pending_ssm_kernel<24><<<grid, 256, 0, stream>>>(ssm_anchor, ssm_replay, read_bank, pending_tau);
+    }
 }
 
 } // namespace nc

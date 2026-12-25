@@ -23,7 +23,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("RAYON_NUM_THREADS", "1")
 
-from park_manager import ParkClient, ParkSupervisor, check_park_auth, park_boot
+from park_manager import ParkClient, ParkSupervisor, check_park_auth, park_boot, resident_full_mask
 from tekken_tokenizer import TekkenTokenizer, split_reasoning_and_tools
 
 
@@ -424,7 +424,7 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
         "tensorfold:parked 0",
         "# HELP tensorfold:resident_mask Bitmask of resident TP ranks (0 when parked).",
         "# TYPE tensorfold:resident_mask gauge",
-        "tensorfold:resident_mask 1",
+        f"tensorfold:resident_mask {resident_full_mask()}",
     ]
     return "\n".join(lines) + "\n"
 
@@ -554,7 +554,7 @@ def make_handler(
                 try:
                     h = client.health()
                     h.setdefault("parked", False)
-                    h.setdefault("resident_mask", 1)
+                    h.setdefault("resident_mask", resident_full_mask())
                     self._send_json(200, h)
                 except Exception as exc:
                     self._send_json(503, {"status": "unavailable", "error": str(exc)})

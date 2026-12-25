@@ -127,6 +127,15 @@ struct RuntimeConfig {
     bool enable_cuda_graphs        = true;   // Capture decode/verify graphs (huge win on RTX PRO 6000)
     bool mtp_kv_fp8                = true;   // Store MTP KV cache in FP8 (saves 0.5 GiB at 1M ctx)
     bool evict_page_cache          = true;   // POSIX_FADV_DONTNEED after load (critical on DGX Spark!)
+
+    // Optional 2-Spark Tensor + Expert Parallelism (TP=2 + EP=2 over ConnectX-7 RoCE v2 / TCP)
+    int tp_size                    = 1;      // 1 = single GPU (default), 2 = 2x DGX Spark
+    int tp_rank                    = 0;      // 0 = head (HTTP + scheduler), 1 = worker
+    std::string tp_master_addr     = "127.0.0.1";
+    int tp_master_port             = 29580;
+    std::string tp_backend         = "auto"; // "auto" | "roce" | "tcp"
+    std::string tp_ib_devs;                  // optional CSV e.g. "rocep1s0f0,roceP2p1s0f0"
+    int tp_gid_index               = -1;     // -1 = auto-detect IPv4 RoCE v2 GID
 };
 
 // Hardware profile detected at runtime

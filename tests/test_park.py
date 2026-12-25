@@ -232,6 +232,19 @@ class TestParkLifecycle(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_tp2_resident_mask(self) -> None:
+        old_tp = os.environ.get("TF_TP_SIZE")
+        try:
+            os.environ["TF_TP_SIZE"] = "1"
+            self.assertEqual(park_manager.resident_full_mask(), 1)
+            os.environ["TF_TP_SIZE"] = "2"
+            self.assertEqual(park_manager.resident_full_mask(), 3)
+        finally:
+            if old_tp is None:
+                os.environ.pop("TF_TP_SIZE", None)
+            else:
+                os.environ["TF_TP_SIZE"] = old_tp
+
 
 if __name__ == "__main__":
     unittest.main()

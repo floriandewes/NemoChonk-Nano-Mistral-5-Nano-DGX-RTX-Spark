@@ -73,8 +73,9 @@ ENV_VARS=(
 
 HTTP_ENV_VARS=(
   API_KEY NC_API_KEY NC_ALLOW_LOCAL_IMAGES NC_ALLOW_REMOTE_IMAGES NC_MAX_BODY_BYTES NC_MAX_IMAGE_BYTES
-  TF_PARK_BOOT TF_PARK_TOKEN TF_PARK_HOLDER TF_PARK_NODES TF_PARK_PEERS TF_PARK_AUTO
-  ENGINE_TIMEOUT NC_ENGINE_CMD_JSON NC_ENGINE_LOG
+  TF_PARK_BOOT TF_PARK_TOKEN TF_PARK_HOLDER TF_PARK_NODES TF_PARK_PEERS TF_PARK_AUTO TF_TP_SIZE
+  TP_SIZE TP_WORKER TP_MASTER_ADDR TP_MASTER_PORT TP_BACKEND TP_IB_DEVS TP_GID_INDEX TP_WORKER_ROOT TP_WORKER_MODEL_DIR
+  RUN_DIR ENGINE_TIMEOUT NC_ENGINE_CMD_JSON NC_ENGINE_LOG
 )
 
 archive_previous_logs() {
@@ -150,6 +151,7 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   echo "  LISTEN          = http://${HOST}:${PORT} (LAN: http://${LAN_IP}:${PORT}, workers=${HTTP_WORKERS})"
   echo "  LOCK_FILE       = ${LOCK_FILE}"
   echo "  LOGS            = ${RUN_DIR}/{engine,http}.log (archive -> ${LOG_ARCHIVE_DIR}/run-*)"
+  echo "  TP_MODE         = tp_size=${TP_SIZE}${TP_WORKER:+ worker=${TP_WORKER} master=${TP_MASTER_ADDR}:${TP_MASTER_PORT} backend=${TP_BACKEND}}"
   echo "  ENGINE_CMD      = ${ROOT}/build/nemochonk_engine ${ENGINE_ARGS[*]}"
   echo "  HTTP_CMD        = ${PY_BIN} ${ROOT}/server/http_server.py ${HTTP_ARGS[*]}"
   for var in "${ENV_VARS[@]}"; do
@@ -206,12 +208,26 @@ if [[ "${TF_PARK_BOOT:-0}" != "1" ]]; then
   park_peers
 fi
 
-NC_ENGINE_CMD_JSON="$("${PY_BIN}" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \
-  "${ROOT}/build/nemochonk_engine" "${ENGINE_ARGS[@]}")"
+if [[ "${TP_SIZE}" == "2" ]]; then
+  if [[ -z "${TP_WORKER}" ]]; then
+    echo "[ERROR] TP_SIZE=2 requires TP_WORKER (e.g. TP_WORKER=fd@10.100.1.102)" >&2
+    exit 1
+  fi
+  _wroot="${TP_WORKER_ROOT:-${ROOT}}"
+  echo "[start] Syncing nemochonk_engine binary to worker ${TP_WORKER}:${_wroot}/build/..."
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "${TP_WORKER}" "mkdir -p $(printf '%q' "${_wroot}/build")"
+  scp -q "${ROOT}/build/nemochonk_engine" "${TP_WORKER}:${_wroot}/build/nemochonk_engine"
+  NC_ENGINE_CMD_JSON="$("${PY_BIN}" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \
+    "${ROOT}/scripts/tp_engine_wrapper.sh" "${ENGINE_ARGS[@]}")"
+else
+  NC_ENGINE_CMD_JSON="$("${PY_BIN}" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \
+    "${ROOT}/build/nemochonk_engine" "${ENGINE_ARGS[@]}")"
+fi
 export NC_ENGINE_CMD_JSON
 export NC_ENGINE_LOG="${RUN_DIR}/engine.log"
+export TF_TP_SIZE="${TP_SIZE}"
 
-echo "[start] Launching park-supervised OpenAI multimodal server + nemochonk_engine on http://${HOST}:${PORT} (gdp=${GDP_QUANT}, trunk=${TRUNK_QUANT}, lm_head=${LM_HEAD_QUANT}, mtp=${MTP_STEPS}, ctx=${MAX_SEQ_LEN}, slots=${MAX_SLOTS}, park_boot=${TF_PARK_BOOT:-0})..."
+echo "[start] Launching park-supervised OpenAI multimodal server + nemochonk_engine on http://${HOST}:${PORT} (tp=${TP_SIZE}, gdp=${GDP_QUANT}, trunk=${TRUNK_QUANT}, lm_head=${LM_HEAD_QUANT}, mtp=${MTP_STEPS}, ctx=${MAX_SEQ_LEN}, slots=${MAX_SLOTS}, park_boot=${TF_PARK_BOOT:-0})..."
 rm -f "${SOCK_PATH}"
 
 if ! "${PY_BIN}" -c "import mistral_common" >/dev/null 2>&1; then

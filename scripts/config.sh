@@ -68,6 +68,19 @@ SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-60}"
 DRY_RUN="${DRY_RUN:-0}"
 ANIM_FRAMES="${ANIM_FRAMES:-50}"         # 50 * 0.10s = 5s animated cat banner
 
+# Optional 2x DGX Spark Tensor + Expert Parallelism (default TP_SIZE=1 = single Spark):
+# Set TP_SIZE=2, TP_WORKER=fd@10.100.1.102, TP_MASTER_ADDR=10.100.1.101 in scripts/local.sh or env.
+export TP_SIZE="${TP_SIZE:-1}"
+export TP_WORKER="${TP_WORKER:-}"
+export TP_MASTER_ADDR="${TP_MASTER_ADDR:-10.100.1.101}"
+export TP_MASTER_PORT="${TP_MASTER_PORT:-29580}"
+export TP_BACKEND="${TP_BACKEND:-auto}"       # auto (RoCE v2 dual-rail -> TCP fallback) | roce | tcp
+export TP_IB_DEVS="${TP_IB_DEVS:-}"           # optional CSV e.g. rocep1s0f0,roceP2p1s0f0
+export TP_GID_INDEX="${TP_GID_INDEX:--1}"
+export TP_WORKER_ROOT="${TP_WORKER_ROOT:-}"
+export TP_WORKER_MODEL_DIR="${TP_WORKER_MODEL_DIR:-}"
+export TF_TP_SIZE="${TP_SIZE}"
+
 # Rank/process park (GLM/DeepSeek/Qwen4/llmodem compatible):
 # - TF_PARK_BOOT=0 (default): boot resident (parking active TF_PARK_PEERS first).
 # - TF_PARK_BOOT=1: boot parked in ~1s (0 GiB GPU used); auto-unparks on first request or POST /admin/unpark.

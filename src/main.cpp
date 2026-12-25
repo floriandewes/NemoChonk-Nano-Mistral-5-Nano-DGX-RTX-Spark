@@ -448,6 +448,8 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                     os << "{\"status\":\"ok\",\"device\":\"" << engine.device().name
                        << "\",\"sm\":\"" << engine.device().sm_major << "." << engine.device().sm_minor
                        << "\",\"vision\":" << ((engine.weights().vision && engine.weights().vision->loaded) ? "true" : "false")
+                       << ",\"tp_size\":" << engine.tp_size()
+                       << ",\"tp_backend\":\"" << engine.tp_backend_summary() << "\""
                        << ",\"max_slots\":" << m.max_slots
                        << ",\"active_sessions\":" << m.active_sessions
                        << ",\"pending_requests\":" << m.pending_requests
@@ -580,7 +582,14 @@ void print_usage(const char* prog) {
         "  --bench [prompt_len]    Run synthetic prefill + decode + MTP throughput benchmark\n"
         "  --max-tokens <N>        Tokens to generate (default: 128)\n"
         "  --temperature <T>       Sampling temperature (default: 1.0, 0 for greedy)\n"
-        "  --min-p <P>             Min-p threshold (default: 0.005)\n",
+        "  --min-p <P>             Min-p threshold (default: 0.005)\n"
+        "  --tp-size <1|2>         Tensor + Expert parallel world size (default: 1)\n"
+        "  --tp-rank <0|1>         TP rank: 0 = head/server, 1 = remote worker\n"
+        "  --tp-master <host>      TP rendezvous master IP/hostname (default: 127.0.0.1)\n"
+        "  --tp-port <port>        TP rendezvous TCP port (default: 29580)\n"
+        "  --tp-backend <mode>     TP transport: auto | roce | tcp (default: auto)\n"
+        "  --tp-ib-devs <csv>      Optional RDMA HCA list (e.g. rocep1s0f0,roceP2p1s0f0)\n"
+        "  --tp-gid-index <N>      Optional RoCE v2 GID index (-1 = auto)\n",
         prog);
 }
 
@@ -616,6 +625,13 @@ int main(int argc, char** argv) {
         else if (a == "--max-tokens")     sp.max_tokens = std::stoi(next_arg());
         else if (a == "--temperature")    sp.temperature = std::stof(next_arg());
         else if (a == "--min-p")          sp.min_p = std::stof(next_arg());
+        else if (a == "--tp-size")        rt.tp_size = std::stoi(next_arg());
+        else if (a == "--tp-rank")        rt.tp_rank = std::stoi(next_arg());
+        else if (a == "--tp-master")      rt.tp_master_addr = next_arg();
+        else if (a == "--tp-port")        rt.tp_master_port = std::stoi(next_arg());
+        else if (a == "--tp-backend")     rt.tp_backend = next_arg();
+        else if (a == "--tp-ib-devs")     rt.tp_ib_devs = next_arg();
+        else if (a == "--tp-gid-index")   rt.tp_gid_index = std::stoi(next_arg());
         else if (a == "--bench") {
             run_bench = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') bench_prompt_len = std::stoi(argv[++i]);
@@ -636,6 +652,14 @@ int main(int argc, char** argv) {
     if (!engine.init(rt)) {
         std::fprintf(stderr, "[error] Engine initialization failed.\n");
         return 1;
+    }
+
+    if (rt.tp_size > 1 && rt.tp_rank != 0) {
+        std::signal(SIGINT, [](int) { /* handled via RPC shutdown or peer disconnect */ });
+        std::signal(SIGTERM, [](int) { std::_Exit(0); });
+        std::atomic<bool> worker_stop{false};
+        engine.run_tp_worker_loop(worker_stop);
+        return 0;
     }
 
     if (!sock_path.empty()) {

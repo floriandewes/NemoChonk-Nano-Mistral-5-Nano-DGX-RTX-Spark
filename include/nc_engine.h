@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "nc_comm.h"
 #include "nc_config.h"
 #include "nc_kernels.cuh"
 #include "nc_tool_choice.h"
@@ -101,6 +102,11 @@ public:
     // Multi-slot continuous-batching server API (thread-safe enqueue + single-GPU-thread scheduler loop)
     void enqueue_request(ConcurrentRequest req);
     void run_concurrent_scheduler(std::atomic<bool>& stop_flag);
+    // TP=2 Rank 1 worker loop (executes lockstep forward/state RPCs driven by Rank 0 until shutdown)
+    void run_tp_worker_loop(std::atomic<bool>& stop_flag);
+    int tp_size() const { return tp_comm_.tp_size(); }
+    int tp_rank() const { return tp_comm_.tp_rank(); }
+    std::string tp_backend_summary() const { return tp_comm_.backend_summary(); }
     int max_slots() const { return static_cast<int>(slots_.size()); }
     int active_sessions() const { return active_sessions_.load(std::memory_order_relaxed); }
     EngineMetricsSnapshot metrics_snapshot() const;
@@ -275,6 +281,27 @@ private:
     void commit_gdp_spec_snapshot(int accepted_idx, int slot_idx);
     void flush_gdp_pending(int slot_idx);
 
+    // TP=2 control-plane helpers (no-ops when tp_size == 1 or on Rank 1)
+    bool is_tp_head() const { return tp_comm_.active() && tp_comm_.tp_rank() == 0; }
+    bool is_tp_worker() const { return tp_comm_.active() && tp_comm_.tp_rank() != 0; }
+    void tp_send_reset_slot(int slot_idx);
+    void tp_send_kv_sync_pages(int slot_idx, int from_page);
+    void tp_send_kv_copy_page(uint32_t old_phys, uint32_t new_phys);
+    void tp_send_flush_gdp(int slot_idx);
+    void tp_send_commit_gdp(int slot_idx, int accepted_idx);
+    void tp_send_save_global_prefix(int slot_idx, int target_idx);
+    void tp_send_restore_global_prefix(int slot_idx, int gp_idx, int cur_pos, int mtp_pos);
+    void tp_send_save_slot_ckpt(int slot_idx, int which);
+    void tp_send_restore_slot_ckpt(int slot_idx, int which, int cur_pos, int mtp_pos);
+    void tp_send_trunk_range(int T, int start_block, int end_block, bool use_cursor_buf,
+                             bool record_spec, int slot_idx, int cur_pos, bool has_img);
+    void tp_send_trunk_lanes(const SpecLane* lanes, int num_lanes, int total_rows,
+                             bool record_spec, bool allow_graph);
+    void tp_send_mtp_layer(int T, int mtp_start_pos, int slot_idx, bool has_img, bool cache_only);
+    void tp_send_mtp_lanes(const SpecLane* lanes, int num_lanes, int total_rows,
+                           bool cache_only, bool allow_graph, int draft_depth);
+    void tp_send_shutdown();
+
     // Round 7 Frontier 1: Dynamic Paged KV + Cross-Slot Global Prefix Pool helpers
     bool ensure_slot_kv_pages(int slot_idx, int needed_tokens, cudaStream_t stream);
     void cow_slot_last_page_if_shared(int slot_idx, int cur_pos, cudaStream_t stream);
@@ -286,6 +313,7 @@ private:
                                bool will_continue_writing, uint64_t lru_seq, cudaStream_t stream);
 
     DeviceProfile device_;
+    TpComm tp_comm_;
     ModelWeights weights_;
     std::vector<SequenceState> slots_;
     bool paged_kv_enabled_ = false;
@@ -362,6 +390,7 @@ private:
         // MoE & Dense FFN scratch (dedicated buffers so moe_stream never aliases main_stream!)
         float* moe_router_logits     = nullptr; // [max_batch, 512]
         int32_t* moe_topk_ids        = nullptr; // [max_batch, 10]
+        int32_t* moe_local_topk_ids  = nullptr; // [max_batch, 10] (EP=2 remapped local expert IDs)
         float* moe_topk_weights      = nullptr; // [max_batch, 10]
         __nv_bfloat16* moe_latent_in = nullptr; // [max_batch, 768]
         __nv_bfloat16* moe_inter     = nullptr; // [max_batch * 10, 4096]

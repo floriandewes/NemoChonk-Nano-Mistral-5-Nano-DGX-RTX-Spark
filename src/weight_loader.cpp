@@ -286,6 +286,203 @@ T* upload_tensor(const SafetensorsArchive& arc, ModelWeights& w, const std::stri
     return static_cast<T*>(dst);
 }
 
+template <typename T>
+T* upload_tensor_slice(const SafetensorsArchive& arc, ModelWeights& w, const std::string& name,
+                       size_t elem_offset, size_t elem_count, cudaStream_t stream) {
+    const TensorView* tv = arc.find(name);
+    if (!tv) {
+        std::fprintf(stderr, "[loader] Missing required tensor: %s\n", name.c_str());
+        return nullptr;
+    }
+    size_t bytes = elem_count * sizeof(T);
+    size_t off_b = elem_offset * sizeof(T);
+    if (off_b + bytes > tv->data_size) {
+        std::fprintf(stderr, "[loader] Slice out of bounds for %s\n", name.c_str());
+        return nullptr;
+    }
+    void* dst = alloc_gpu(w, bytes);
+    NC_CUDA_CHECK(cudaMemcpyAsync(dst, arc.ptr(*tv) + off_b, bytes, cudaMemcpyHostToDevice, stream));
+    return static_cast<T*>(dst);
+}
+
+// Quantize a BF16 matrix already loaded into staging_bf16 [N, K] (with optional staging_qscale) into out.
+bool finalize_linear_from_staging(
+    ModelWeights& w,
+    int N, int K,
+    WeightQuantMode target_mode,
+    bool has_ckpt_scales,
+    LinearWeight& out,
+    __nv_bfloat16* staging_bf16,
+    float* staging_qscale,
+    cudaStream_t stream)
+{
+    out.N = N;
+    out.K = K;
+    out.mode = target_mode;
+    if (target_mode == WeightQuantMode::BF16) {
+        return true;
+    }
+    out.data  = alloc_gpu(w, out.data_bytes());
+    out.scale = static_cast<uint8_t*>(alloc_gpu(w, out.scale_bytes()));
+    if (target_mode == WeightQuantMode::MXFP8) {
+        launch_quantize_bf16_to_mxfp8(
+            staging_bf16, has_ckpt_scales ? staging_qscale : nullptr,
+            static_cast<uint8_t*>(out.data), out.scale, N, K, stream);
+        launch_certify_mxfp8_rebase(out, stream);
+    } else if (is_int4_quant(target_mode)) {
+        launch_quantize_bf16_to_int4(
+            staging_bf16, static_cast<uint8_t*>(out.data), out.scale,
+            N, K, int4_group_size(target_mode), stream);
+    } else {
+        launch_quantize_bf16_to_mxfp4(
+            staging_bf16, static_cast<uint8_t*>(out.data), out.scale, N, K, stream);
+    }
+    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    return true;
+}
+
+// Upload a stacked BF16 linear matrix where each source tensor is sliced along rows by (tp_rank / tp_size).
+// When tp_size == 1, loads full tensors identically to load_linear_stacked.
+bool load_linear_stacked_row_shard(
+    const SafetensorsArchive& arc,
+    ModelWeights& w,
+    const std::vector<std::string>& weight_names,
+    const std::vector<std::string>& scale_names,
+    int N_local, int K,
+    int tp_size, int tp_rank,
+    WeightQuantMode target_mode,
+    LinearWeight& out,
+    __nv_bfloat16* staging_bf16,
+    float* staging_qscale,
+    cudaStream_t stream)
+{
+    out.N = N_local;
+    out.K = K;
+    out.mode = target_mode;
+
+    __nv_bfloat16* bf16_dst = staging_bf16;
+    if (target_mode == WeightQuantMode::BF16) {
+        out.data = alloc_gpu(w, static_cast<size_t>(N_local) * K * sizeof(__nv_bfloat16));
+        out.scale = nullptr;
+        bf16_dst = static_cast<__nv_bfloat16*>(out.data);
+    }
+
+    size_t row_off = 0;
+    for (const auto& wn : weight_names) {
+        const TensorView* tv = arc.find(wn);
+        if (!tv) {
+            std::fprintf(stderr, "[loader] Missing linear weight: %s\n", wn.c_str());
+            return false;
+        }
+        size_t full_rows = tv->data_size / (static_cast<size_t>(K) * sizeof(__nv_bfloat16));
+        size_t local_rows = full_rows / static_cast<size_t>(tp_size);
+        size_t start_row  = static_cast<size_t>(tp_rank) * local_rows;
+        size_t copy_bytes = local_rows * static_cast<size_t>(K) * sizeof(__nv_bfloat16);
+        NC_CUDA_CHECK(cudaMemcpyAsync(
+            bf16_dst + row_off * K,
+            arc.ptr(*tv) + start_row * static_cast<size_t>(K) * sizeof(__nv_bfloat16),
+            copy_bytes, cudaMemcpyHostToDevice, stream));
+        row_off += local_rows;
+    }
+    if (static_cast<int>(row_off) != N_local) {
+        std::fprintf(stderr, "[loader] Sharded row mismatch for %s: got %zu expected %d\n",
+                     weight_names[0].c_str(), row_off, N_local);
+        return false;
+    }
+
+    bool has_ckpt_scales = (!scale_names.empty() && target_mode == WeightQuantMode::MXFP8);
+    if (has_ckpt_scales) {
+        for (const auto& sn : scale_names) {
+            if (!arc.find(sn)) { has_ckpt_scales = false; break; }
+        }
+    }
+    if (has_ckpt_scales) {
+        size_t s_off = 0;
+        int blocks_k = K / 32;
+        for (const auto& sn : scale_names) {
+            const TensorView* tv = arc.find(sn);
+            size_t full_rows  = tv->data_size / (static_cast<size_t>(blocks_k) * sizeof(float));
+            size_t local_rows = full_rows / static_cast<size_t>(tp_size);
+            size_t start_row  = static_cast<size_t>(tp_rank) * local_rows;
+            size_t copy_bytes = local_rows * static_cast<size_t>(blocks_k) * sizeof(float);
+            NC_CUDA_CHECK(cudaMemcpyAsync(
+                staging_qscale + s_off * blocks_k,
+                arc.ptr(*tv) + start_row * static_cast<size_t>(blocks_k) * sizeof(float),
+                copy_bytes, cudaMemcpyHostToDevice, stream));
+            s_off += local_rows;
+        }
+    }
+    return finalize_linear_from_staging(w, N_local, K, target_mode, has_ckpt_scales, out, staging_bf16, staging_qscale, stream);
+}
+
+// Upload a single BF16 linear matrix [N, K_full] sliced along columns by (tp_rank / tp_size) -> [N, K_local].
+bool load_linear_col_shard(
+    const SafetensorsArchive& arc,
+    ModelWeights& w,
+    const std::string& weight_name,
+    const std::string& scale_name, // empty if none
+    int N, int K_full,
+    int tp_size, int tp_rank,
+    WeightQuantMode target_mode,
+    LinearWeight& out,
+    __nv_bfloat16* staging_bf16,
+    float* staging_qscale,
+    cudaStream_t stream)
+{
+    const int K_local   = K_full / tp_size;
+    const int col_start = tp_rank * K_local;
+    out.N = N;
+    out.K = K_local;
+    out.mode = target_mode;
+
+    const TensorView* tv = arc.find(weight_name);
+    if (!tv) {
+        std::fprintf(stderr, "[loader] Missing linear weight: %s\n", weight_name.c_str());
+        return false;
+    }
+
+    __nv_bfloat16* bf16_dst = staging_bf16;
+    if (target_mode == WeightQuantMode::BF16) {
+        out.data = alloc_gpu(w, static_cast<size_t>(N) * K_local * sizeof(__nv_bfloat16));
+        out.scale = nullptr;
+        bf16_dst = static_cast<__nv_bfloat16*>(out.data);
+    }
+
+    if (tp_size == 1) {
+        NC_CUDA_CHECK(cudaMemcpyAsync(bf16_dst, arc.ptr(*tv), tv->data_size, cudaMemcpyHostToDevice, stream));
+    } else {
+        std::vector<__nv_bfloat16> h_slice(static_cast<size_t>(N) * K_local);
+        const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(arc.ptr(*tv));
+        for (int r = 0; r < N; ++r) {
+            std::memcpy(h_slice.data() + static_cast<size_t>(r) * K_local,
+                        src + static_cast<size_t>(r) * K_full + col_start,
+                        static_cast<size_t>(K_local) * sizeof(__nv_bfloat16));
+        }
+        NC_CUDA_CHECK(cudaMemcpy(bf16_dst, h_slice.data(), h_slice.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    }
+
+    bool has_ckpt_scales = (!scale_name.empty() && target_mode == WeightQuantMode::MXFP8 && arc.find(scale_name) != nullptr);
+    if (has_ckpt_scales) {
+        const TensorView* stv = arc.find(scale_name);
+        const int bk_full  = K_full / 32;
+        const int bk_local = K_local / 32;
+        const int bk_start = col_start / 32;
+        if (tp_size == 1) {
+            NC_CUDA_CHECK(cudaMemcpyAsync(staging_qscale, arc.ptr(*stv), stv->data_size, cudaMemcpyHostToDevice, stream));
+        } else {
+            std::vector<float> h_s(static_cast<size_t>(N) * bk_local);
+            const float* ssrc = reinterpret_cast<const float*>(arc.ptr(*stv));
+            for (int r = 0; r < N; ++r) {
+                std::memcpy(h_s.data() + static_cast<size_t>(r) * bk_local,
+                            ssrc + static_cast<size_t>(r) * bk_full + bk_start,
+                            static_cast<size_t>(bk_local) * sizeof(float));
+            }
+            NC_CUDA_CHECK(cudaMemcpy(staging_qscale, h_s.data(), h_s.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+    }
+    return finalize_linear_from_staging(w, N, K_local, target_mode, has_ckpt_scales, out, staging_bf16, staging_qscale, stream);
+}
+
 // Upload a BF16 linear matrix (possibly stacked from multiple checkpoint matrices along rows)
 // and quantize on GPU to target_mode (BF16 / MXFP8 / MXFP4), using exact checkpoint qscale_weight when available!
 bool load_linear_stacked(
@@ -456,19 +653,25 @@ bool load_moe_layer(
             3072, 768, rt.latent_quant, moe.routed_up_proj, staging_bf16, staging_qscale, stream))
         return false;
 
-    if (!load_linear_stacked(
+    const int tp_size = std::max(1, rt.tp_size);
+    const int tp_rank = rt.tp_rank;
+    const int local_shared_h = 4096 / tp_size;
+
+    if (!load_linear_stacked_row_shard(
             arc, w, {pfx + ".shared_experts.w1.weight"}, {pfx + ".shared_experts.w1.qscale_weight"},
-            4096, 3072, rt.trunk_quant, moe.shared_w1, staging_bf16, staging_qscale, stream))
+            local_shared_h, 3072, tp_size, tp_rank, rt.trunk_quant, moe.shared_w1, staging_bf16, staging_qscale, stream))
         return false;
 
-    if (!load_linear_stacked(
-            arc, w, {pfx + ".shared_experts.w2.weight"}, {pfx + ".shared_experts.w2.qscale_weight"},
-            3072, 4096, rt.trunk_quant, moe.shared_w2, staging_bf16, staging_qscale, stream))
+    if (!load_linear_col_shard(
+            arc, w, pfx + ".shared_experts.w2.weight", pfx + ".shared_experts.w2.qscale_weight",
+            3072, 4096, tp_size, tp_rank, rt.trunk_quant, moe.shared_w2, staging_bf16, staging_qscale, stream))
         return false;
 
-    // Stack all 512 packed MXFP4 routed experts directly into contiguous GPU buffers
+    // Stack local MXFP4 routed experts (EP=tp_size: 512 on TP=1, 256 per rank on TP=2!)
     // Parallel multi-threaded host staging into 128-expert pinned slabs -> 4-6x faster cold NVMe load!
-    constexpr int E = 512;
+    constexpr int E_FULL = 512;
+    const int E = E_FULL / tp_size;
+    const int e_global_start = tp_rank * E;
     constexpr size_t W1_BYTES = 4096ULL * 384ULL;
     constexpr size_t S1_BYTES = 4096ULL * 24ULL;
     constexpr size_t W2_BYTES = 768ULL * 2048ULL;
@@ -485,24 +688,21 @@ bool load_moe_layer(
     moe.experts.num_experts = E;
     moe.experts.hidden_dim  = 4096;
     moe.experts.latent_dim  = 768;
-    moe.experts.w1_data  = static_cast<uint8_t*>(alloc_gpu(w, E * W1_BYTES));
-    moe.experts.w1_scale = static_cast<uint8_t*>(alloc_gpu(w, E * S1_BYTES));
+    moe.experts.w1_data  = static_cast<uint8_t*>(alloc_gpu(w, static_cast<size_t>(E) * W1_BYTES));
+    moe.experts.w1_scale = static_cast<uint8_t*>(alloc_gpu(w, static_cast<size_t>(E) * S1_BYTES));
     if (env_w2_kmajor) {
         moe.experts.w2_data   = nullptr;
         moe.experts.w2_scale  = nullptr;
-        moe.experts.w2_kmajor = static_cast<W2StripeK32*>(alloc_gpu(w, E * W2K_BYTES));
+        moe.experts.w2_kmajor = static_cast<W2StripeK32*>(alloc_gpu(w, static_cast<size_t>(E) * W2K_BYTES));
     } else {
-        moe.experts.w2_data   = static_cast<uint8_t*>(alloc_gpu(w, E * W2_BYTES));
-        moe.experts.w2_scale  = static_cast<uint8_t*>(alloc_gpu(w, E * S2_BYTES));
+        moe.experts.w2_data   = static_cast<uint8_t*>(alloc_gpu(w, static_cast<size_t>(E) * W2_BYTES));
+        moe.experts.w2_scale  = static_cast<uint8_t*>(alloc_gpu(w, static_cast<size_t>(E) * S2_BYTES));
         moe.experts.w2_kmajor = nullptr;
     }
 
-    const uint8_t* w1_ptrs[E];
-    const uint8_t* s1_ptrs[E];
-    const uint8_t* w2_ptrs[E];
-    const uint8_t* s2_ptrs[E];
+    std::vector<const uint8_t*> w1_ptrs(E), s1_ptrs(E), w2_ptrs(E), s2_ptrs(E);
     for (int e = 0; e < E; ++e) {
-        std::string ep = pfx + ".experts." + std::to_string(e);
+        std::string ep = pfx + ".experts." + std::to_string(e_global_start + e);
         const TensorView* w1 = arc.find(ep + ".w1.weight");
         const TensorView* s1 = arc.find(ep + ".w1.weight_scale");
         const TensorView* w2 = arc.find(ep + ".w2.weight");
@@ -673,8 +873,15 @@ bool load_pca_sidecar(const std::string& path, ModelWeights& w, cudaStream_t str
 
 bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream_t stream) {
     w.rt = rt;
+    w.tp_size = std::max(1, rt.tp_size);
+    w.tp_rank = rt.tp_rank;
     w.block_specs = parse_layer_pattern(w.cfg.hybrid_layer_pattern);
     w.blocks.resize(w.block_specs.size());
+
+    if (w.tp_size > 1) {
+        std::printf("[loader] TP=%d EP=%d rank=%d: sharding GDP (12 heads), MoE (256 experts), Shared/Dense FFN (half hidden).\n",
+                    w.tp_size, w.tp_size, w.tp_rank);
+    }
 
     SafetensorsArchive arc;
     if (!arc.open_dir(rt.model_dir)) return false;
@@ -697,8 +904,8 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
     w.wide_readout_logit = upload_tensor<__nv_bfloat16>(arc, w, "wide_residual_readout.read_logit", stream);
     w.final_norm         = upload_tensor<__nv_bfloat16>(arc, w, "norm.weight", stream);
 
-    // 2. LM Head (262144 x 3072): quantize in 65536-row chunks to keep staging VRAM <= 384 MiB!
-    //    When MTP is enabled, also build a full-vocab MXFP4 draft LM head (428 MB, ~1.5 ms/step, ~98% recall!)
+    // 2. LM Head (262144 x 3072): only needed on Rank 0 (scheduler/sampler); Rank 1 skips it (~0.8-1.2 GiB saved!).
+    if (w.tp_rank == 0) {
     const TensorView* lm_tv = arc.find("output.weight");
     if (!lm_tv) {
         std::fprintf(stderr, "[loader] Missing output.weight\n");
@@ -798,8 +1005,17 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         std::printf("[loader] Built full-vocab MXFP4 MTP draft LM head (%.1f MiB, exact 262K vocab).\n",
                     (w.lm_head_draft.data_bytes() + w.lm_head_draft.scale_bytes()) / (1024.0 * 1024.0));
     }
+    } // end if (w.tp_rank == 0) for LM head
 
     // 3. Load all 40 Decoder Blocks (mapped from 72 sublayers)
+    const int tp_size = w.tp_size;
+    const int tp_rank = w.tp_rank;
+    const int gdp_nh  = w.local_gdp_heads();
+    const int gdp_qkv_rows = w.local_gdp_qkv_gate_dim();
+    const int gdp_db_rows  = w.local_gdp_db_dim();
+    const int gdp_conv_dim = w.local_gdp_conv_dim();
+    const int dense_h      = w.local_dense_hidden();
+
     for (size_t bi = 0; bi < w.block_specs.size(); ++bi) {
         const auto& spec = w.block_specs[bi];
         auto& blk = w.blocks[bi];
@@ -812,60 +1028,67 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         blk.attn_res.retention_logit = upload_tensor<__nv_bfloat16>(arc, w, mpfx + ".attention_connection.writer.discount.retention_logit", stream);
 
         if (spec.mixer == MixerType::GDP) {
-            // GDP_QUANT=mxfp4: keep MXFP8 main weights for prefill and keep an MXFP4 copy for
-            // decode batches up to R=32 rows (M_TILES=1/2 custom TC GEMV).
             const bool gdp_dual_mx4 = (rt.gdp_quant == WeightQuantMode::MXFP4);
             const WeightQuantMode gdp_main_mode = gdp_dual_mx4 ? WeightQuantMode::MXFP8 : rt.gdp_quant;
-            if (!load_linear_stacked(
+            if (!load_linear_stacked_row_shard(
                     arc, w,
                     {mpfx + ".attention.wq.weight", mpfx + ".attention.wk.weight",
                      mpfx + ".attention.wv.weight", mpfx + ".attention.wo_gate.weight"},
                     {},
-                    18432, 3072, gdp_main_mode, blk.gdp.wqkv_gate, staging_bf16, staging_qscale, stream)) {
+                    gdp_qkv_rows, 3072, tp_size, tp_rank, gdp_main_mode, blk.gdp.wqkv_gate, staging_bf16, staging_qscale, stream)) {
                 cleanup_staging(); return false;
             }
-            if (gdp_dual_mx4 && !load_linear_stacked(
+            if (gdp_dual_mx4 && !load_linear_stacked_row_shard(
                     arc, w,
                     {mpfx + ".attention.wq.weight", mpfx + ".attention.wk.weight",
                      mpfx + ".attention.wv.weight", mpfx + ".attention.wo_gate.weight"},
                     {},
-                    18432, 3072, WeightQuantMode::MXFP4, blk.gdp.wqkv_gate_mx4, staging_bf16, staging_qscale, stream)) {
+                    gdp_qkv_rows, 3072, tp_size, tp_rank, WeightQuantMode::MXFP4, blk.gdp.wqkv_gate_mx4, staging_bf16, staging_qscale, stream)) {
                 cleanup_staging(); return false;
             }
-            if (!load_linear_stacked(
+            if (!load_linear_stacked_row_shard(
                     arc, w,
                     {mpfx + ".attention.w_decay.weight", mpfx + ".attention.w_beta.weight"},
                     {},
-                    96, 3072, WeightQuantMode::BF16, blk.gdp.w_decay_beta, staging_bf16, staging_qscale, stream)) {
+                    gdp_db_rows, 3072, tp_size, tp_rank, WeightQuantMode::BF16, blk.gdp.w_decay_beta, staging_bf16, staging_qscale, stream)) {
                 cleanup_staging(); return false;
             }
-            if (!load_linear_stacked(
-                    arc, w,
-                    {mpfx + ".attention.wo.weight"},
-                    {},
-                    3072, 1536, gdp_main_mode, blk.gdp.wo, staging_bf16, staging_qscale, stream)) {
+            if (!load_linear_col_shard(
+                    arc, w, mpfx + ".attention.wo.weight", "",
+                    3072, 1536, tp_size, tp_rank, gdp_main_mode, blk.gdp.wo, staging_bf16, staging_qscale, stream)) {
                 cleanup_staging(); return false;
             }
-            if (gdp_dual_mx4 && !load_linear_stacked(
-                    arc, w,
-                    {mpfx + ".attention.wo.weight"},
-                    {},
-                    3072, 1536, WeightQuantMode::MXFP4, blk.gdp.wo_mx4, staging_bf16, staging_qscale, stream)) {
+            if (gdp_dual_mx4 && !load_linear_col_shard(
+                    arc, w, mpfx + ".attention.wo.weight", "",
+                    3072, 1536, tp_size, tp_rank, WeightQuantMode::MXFP4, blk.gdp.wo_mx4, staging_bf16, staging_qscale, stream)) {
                 cleanup_staging(); return false;
             }
-            // Stack q_conv1d [3072,4], k_conv1d [9216,4], v_conv1d [4608,4] -> [16896, 4]
-            blk.gdp.conv_weight = static_cast<__nv_bfloat16*>(alloc_gpu(w, 16896ULL * 4 * sizeof(__nv_bfloat16)));
+            // Stack sliced q_conv1d [nh*128,4], k_conv1d [nh*384,4], v_conv1d [nh*192,4] -> [gdp_conv_dim, 4]
+            blk.gdp.conv_weight = static_cast<__nv_bfloat16*>(alloc_gpu(w, static_cast<size_t>(gdp_conv_dim) * 4 * sizeof(__nv_bfloat16)));
             const TensorView* qc = arc.find(mpfx + ".attention.q_conv1d.weight");
             const TensorView* kc = arc.find(mpfx + ".attention.k_conv1d.weight");
             const TensorView* vc = arc.find(mpfx + ".attention.v_conv1d.weight");
             if (!qc || !kc || !vc) { cleanup_staging(); return false; }
-            NC_CUDA_CHECK(cudaMemcpyAsync(blk.gdp.conv_weight, arc.ptr(*qc), qc->data_size, cudaMemcpyHostToDevice, stream));
-            NC_CUDA_CHECK(cudaMemcpyAsync(blk.gdp.conv_weight + 3072 * 4, arc.ptr(*kc), kc->data_size, cudaMemcpyHostToDevice, stream));
-            NC_CUDA_CHECK(cudaMemcpyAsync(blk.gdp.conv_weight + (3072 + 9216) * 4, arc.ptr(*vc), vc->data_size, cudaMemcpyHostToDevice, stream));
+            const size_t q_local = static_cast<size_t>(gdp_nh) * 128ULL;
+            const size_t k_local = static_cast<size_t>(gdp_nh) * 384ULL;
+            const size_t v_local = static_cast<size_t>(gdp_nh) * 192ULL;
+            NC_CUDA_CHECK(cudaMemcpyAsync(blk.gdp.conv_weight,
+                arc.ptr(*qc) + static_cast<size_t>(tp_rank) * q_local * 4 * sizeof(__nv_bfloat16),
+                q_local * 4 * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(blk.gdp.conv_weight + q_local * 4,
+                arc.ptr(*kc) + static_cast<size_t>(tp_rank) * k_local * 4 * sizeof(__nv_bfloat16),
+                k_local * 4 * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(blk.gdp.conv_weight + (q_local + k_local) * 4,
+                arc.ptr(*vc) + static_cast<size_t>(tp_rank) * v_local * 4 * sizeof(__nv_bfloat16),
+                v_local * 4 * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
 
-            blk.gdp.A_log   = upload_tensor<__nv_bfloat16>(arc, w, mpfx + ".attention.decay.A_log", stream);
-            blk.gdp.dt_bias = upload_tensor<__nv_bfloat16>(arc, w, mpfx + ".attention.decay.dt_bias", stream);
-            blk.gdp.o_norm  = upload_tensor<__nv_bfloat16>(arc, w, mpfx + ".attention.o_norm.weight", stream);
+            blk.gdp.A_log   = upload_tensor_slice<__nv_bfloat16>(arc, w, mpfx + ".attention.decay.A_log",
+                                                                 static_cast<size_t>(tp_rank) * gdp_nh, gdp_nh, stream);
+            blk.gdp.dt_bias = upload_tensor_slice<__nv_bfloat16>(arc, w, mpfx + ".attention.decay.dt_bias",
+                                                                 static_cast<size_t>(tp_rank) * gdp_nh, gdp_nh, stream);
+            blk.gdp.o_norm  = upload_tensor_slice<__nv_bfloat16>(arc, w, mpfx + ".attention.o_norm.weight",
+                                                                 static_cast<size_t>(tp_rank) * gdp_nh * 64ULL,
+                                                                 static_cast<size_t>(gdp_nh) * 64ULL, stream);
         } else {
             if (!load_sparse_mqa(arc, w, mpfx, rt.trunk_quant, blk.smqa, staging_bf16, staging_qscale, stream)) {
                 cleanup_staging(); return false;
@@ -873,7 +1096,6 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         }
 
         if (spec.ffn != FfnType::NONE) {
-            // Dense FFNs ('-') use their own sublayer index; Shortcut MoE ('E') shares the mixer's sublayer index!
             std::string fpfx = "layers." + std::to_string(spec.ffn_sublayer_idx);
             if (!arc.find(fpfx + ".ffn_norm.weight")) {
                 fpfx = "layers." + std::to_string(spec.mixer_sublayer_idx);
@@ -884,12 +1106,12 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
             blk.ffn_res.retention_logit = upload_tensor<__nv_bfloat16>(arc, w, fpfx + ".ffn_connection.writer.discount.retention_logit", stream);
 
             if (spec.ffn == FfnType::DENSE) {
-                if (!load_linear_stacked(
+                if (!load_linear_stacked_row_shard(
                         arc, w, {fpfx + ".ffn.ffn.w1.weight"}, {fpfx + ".ffn.ffn.w1.qscale_weight"},
-                        12288, 3072, rt.trunk_quant, blk.dense_ffn.w1, staging_bf16, staging_qscale, stream) ||
-                    !load_linear_stacked(
-                        arc, w, {fpfx + ".ffn.ffn.w2.weight"}, {fpfx + ".ffn.ffn.w2.qscale_weight"},
-                        3072, 12288, rt.trunk_quant, blk.dense_ffn.w2, staging_bf16, staging_qscale, stream)) {
+                        dense_h, 3072, tp_size, tp_rank, rt.trunk_quant, blk.dense_ffn.w1, staging_bf16, staging_qscale, stream) ||
+                    !load_linear_col_shard(
+                        arc, w, fpfx + ".ffn.ffn.w2.weight", fpfx + ".ffn.ffn.w2.qscale_weight",
+                        3072, 12288, tp_size, tp_rank, rt.trunk_quant, blk.dense_ffn.w2, staging_bf16, staging_qscale, stream)) {
                     cleanup_staging(); return false;
                 }
             } else {
@@ -921,8 +1143,8 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         }
     }
 
-    // 5. Load Pixtral Vision Encoder weights (~3.11 GiB BF16) if present in checkpoint
-    if (arc.find("vision_encoder.patch_conv.weight") != nullptr) {
+    // 5. Load Pixtral Vision Encoder weights (~3.11 GiB BF16) on Rank 0 if present in checkpoint
+    if (w.tp_rank == 0 && arc.find("vision_encoder.patch_conv.weight") != nullptr) {
         w.vision = new VisionWeights();
         auto& vw = *w.vision;
         vw.layers.resize(vw.cfg.num_layers);
@@ -971,8 +1193,8 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         }
     }
 
-    // 6. Optional PCA-64 Draft LM Head Sidecar
-    if (!rt.pca_sidecar_path.empty()) {
+    // 6. Optional PCA-64/256 Draft LM Head Sidecar (Rank 0 only)
+    if (w.tp_rank == 0 && !rt.pca_sidecar_path.empty()) {
         load_pca_sidecar(rt.pca_sidecar_path, w, stream);
     }
 

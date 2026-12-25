@@ -25,11 +25,20 @@ CUDA_INC  := /usr/local/cuda/include
 COMMON_INC := -Iinclude -I$(CUDA_INC)
 DEPFLAGS  := -MMD -MP
 
-CXXFLAGS  := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread $(COMMON_INC) $(DEPFLAGS)
+HAS_IBVERBS := $(shell test -f /usr/include/infiniband/verbs.h && echo 1 || echo 0)
+ifeq ($(HAS_IBVERBS),1)
+  IBVERBS_CFLAGS := -DNC_HAS_IBVERBS
+  IBVERBS_LIBS   := -libverbs
+else
+  IBVERBS_CFLAGS :=
+  IBVERBS_LIBS   :=
+endif
+
+CXXFLAGS  := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread $(COMMON_INC) $(IBVERBS_CFLAGS) $(DEPFLAGS)
 CFLAGS    := -O3 -std=c11 -Wall -Wextra -Wno-unused-parameter -pthread -fPIC $(COMMON_INC) $(DEPFLAGS)
-NVCCFLAGS := -O3 -std=c++17 $(GENCODE) --use_fast_math -Xptxas=-v $(COMMON_INC) $(DEPFLAGS) \
+NVCCFLAGS := -O3 -std=c++17 $(GENCODE) --use_fast_math -Xptxas=-v $(COMMON_INC) $(IBVERBS_CFLAGS) $(DEPFLAGS) \
              -Xcompiler "-Wall -Wno-unused-parameter -pthread"
-LDFLAGS   := -lcublasLt -lcublas -lcuda -lpthread -ldl -lrt
+LDFLAGS   := -lcublasLt -lcublas -lcuda $(IBVERBS_LIBS) -lpthread -ldl -lrt
 
 KERNEL_SRCS := \
 	src/kernels/wide_residual.cu \
@@ -42,13 +51,15 @@ KERNEL_SRCS := \
 
 KERNEL_OBJS := $(patsubst src/kernels/%.cu,$(BUILD_DIR)/k_%.o,$(KERNEL_SRCS))
 LOADER_OBJ  := $(BUILD_DIR)/weight_loader.o
+COMM_OBJ    := $(BUILD_DIR)/comm_tp.o
 SHM_OBJ     := $(BUILD_DIR)/shm_ring.o
 SHM_SO      := $(BUILD_DIR)/libnc_shm.so
 ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
+TEST_COMM_OBJ := $(BUILD_DIR)/test_comm_tp.o
 
-ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
+ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_comm_tp $(SHM_SO)
 
 all: $(ALL_BINS)
 
@@ -60,6 +71,9 @@ $(BUILD_DIR)/k_%.o: src/kernels/%.cu | $(BUILD_DIR)
 
 $(LOADER_OBJ): src/weight_loader.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MF $(@:.o=.d) -c $< -o $@
+
+$(COMM_OBJ): src/comm_tp.cu | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
 $(SHM_OBJ): src/shm_ring.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -MF $(@:.o=.d) -c $< -o $@
@@ -76,10 +90,16 @@ $(MAIN_OBJ): src/main.cpp | $(BUILD_DIR)
 $(TEST_OBJ): tests/test_kernels.cu | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
-$(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(MAIN_OBJ)
+$(TEST_COMM_OBJ): tests/test_comm_tp.cu | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
+
+$(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(COMM_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(MAIN_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
+$(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(COMM_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
+	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/test_comm_tp: $(COMM_OBJ) $(TEST_COMM_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
 test: $(BUILD_DIR)/test_kernels

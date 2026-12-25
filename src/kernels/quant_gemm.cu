@@ -999,10 +999,13 @@ __global__ void gemv_mxfp8_tc_kernel(
             if (bk_super + 32 <= num_blocks_k) {
                 // 100% coalesced 32B/row sector load (cached in L2, zero .cs thrashing!)
                 sv = *reinterpret_cast<const uint2*>(sp + s_col * 8);
-            } else if (bk_super + 16 <= num_blocks_k) {
+            } else if (bk_super + 16 == num_blocks_k) {
                 // Exact 512-K remainder (e.g. gdp.wo K=1536 -> 48 blocks = 32 + 16)
                 sv.x = *reinterpret_cast<const uint32_t*>(sp + s_col * 4);
                 sv.y = 0u;
+            } else if (bk_super + 24 == num_blocks_k) {
+                // Exact 768-K remainder (e.g. TP=2 gdp.wo K=768 -> 24 blocks = 3 * 8B coalesced!)
+                sv = (s_col < 3) ? *reinterpret_cast<const uint2*>(sp + s_col * 8) : make_uint2(0u, 0u);
             } else {
                 // Generic tail for arbitrary K % 32 == 0
                 int rem = num_blocks_k - bk_super;
@@ -1024,7 +1027,7 @@ __global__ void gemv_mxfp8_tc_kernel(
         if (bk_super + 32 <= num_blocks_k) {
             s_S[sbuf][s_col * 2 + 0][s_row] = sv.x;
             s_S[sbuf][s_col * 2 + 1][s_row] = sv.y;
-        } else if (bk_super + 16 <= num_blocks_k) {
+        } else if (bk_super + 16 == num_blocks_k) {
             s_S[sbuf][s_col][s_row] = sv.x;
         } else {
             s_S[sbuf][s_col * 2 + 0][s_row] = sv.x;
@@ -1578,9 +1581,11 @@ __global__ void gemv_mxfp8_tc_v2_kernel(
             const uint8_t* sp = W_scale + static_cast<int64_t>(sn) * num_blocks_k + bk_super;
             if (bk_super + 32 <= num_blocks_k) {
                 sv = *reinterpret_cast<const uint2*>(sp + s_col * 8);
-            } else if (bk_super + 16 <= num_blocks_k) {
+            } else if (bk_super + 16 == num_blocks_k) {
                 sv.x = *reinterpret_cast<const uint32_t*>(sp + s_col * 4);
                 sv.y = 0u;
+            } else if (bk_super + 24 == num_blocks_k) {
+                sv = (s_col < 3) ? *reinterpret_cast<const uint2*>(sp + s_col * 8) : make_uint2(0u, 0u);
             } else {
                 int rem = num_blocks_k - bk_super;
                 uint32_t p0 = 0u, p1 = 0u;
@@ -1601,7 +1606,7 @@ __global__ void gemv_mxfp8_tc_v2_kernel(
         if (bk_super + 32 <= num_blocks_k) {
             s_S[sbuf][s_col * 2 + 0][s_row] = sv.x;
             s_S[sbuf][s_col * 2 + 1][s_row] = sv.y;
-        } else if (bk_super + 16 <= num_blocks_k) {
+        } else if (bk_super + 16 == num_blocks_k) {
             s_S[sbuf][s_col][s_row] = sv.x;
         } else {
             s_S[sbuf][s_col * 2 + 0][s_row] = sv.x;

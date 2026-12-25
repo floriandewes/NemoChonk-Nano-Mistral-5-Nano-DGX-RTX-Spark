@@ -23,3 +23,14 @@
 # HTTP_TIMEOUT=30
 # SMOKE_TEST=1
 # ANIM_FRAMES=50             # Set NO_ANIM=1 to skip animation, NO_COLOR=1 for plain output
+
+# Multi-Spark Tensor Parallelism (optional, default TP_SIZE=1)
+# TP_SIZE=2                  # 1 = single Spark (default), 2 = 2x DGX Sparks (TP=2 + EP=2)
+# TP_WORKER=fd@10.100.1.102  # SSH target of rank 1 Spark (must have identical model files)
+# TP_MASTER_ADDR=10.100.1.101 # Rank 0 IP reachable from rank 1 (ConnectX-7 RoCE interface preferred)
+# TP_MASTER_PORT=29580       # TCP rendezvous port for QP exchange / fallback
+# TP_BACKEND=auto            # auto (dual-rail RoCE v2 w/ TCP fallback) | roce | tcp
+# TP_IB_DEVS=auto            # auto or comma-separated RDMA devices (e.g. rocep1s0f0,roceP2p1s0f0)
+# TP_GID_INDEX=-1            # -1 = auto RoCE v2 GID, or explicit index (e.g. 3)
+# TP_WORKER_DIR=             # Repo directory on rank 1 (defaults to same path as rank 0)
+# TP_WORKER_MODEL_DIR=       # Model directory on rank 1 (defaults to MODEL_DIR)

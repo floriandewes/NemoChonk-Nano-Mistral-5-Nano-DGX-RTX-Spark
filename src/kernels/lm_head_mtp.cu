@@ -115,7 +115,7 @@ __global__ void pca_approx_scores_kernel(
     float* __restrict__ approx_scores,     // [vocab]
     int vocab_size, int rank)
 {
-    __shared__ float s_h[128];
+    __shared__ float s_h[256];
     if (threadIdx.x < rank) s_h[threadIdx.x] = h_proj[threadIdx.x];
     __syncthreads();
 

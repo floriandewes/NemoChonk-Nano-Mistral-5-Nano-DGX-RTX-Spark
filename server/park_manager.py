@@ -57,6 +57,14 @@ def park_boot() -> bool:
     return _env("TF_PARK_BOOT", "0") == "1"
 
 
+def resident_full_mask() -> int:
+    try:
+        tp = int(_env("TF_TP_SIZE") or _env("TP_SIZE", "1") or "1")
+    except ValueError:
+        tp = 1
+    return (1 << max(1, min(tp, 8))) - 1
+
+
 def check_park_auth(auth_header: str | None) -> bool:
     expect = park_token()
     if not expect:
@@ -380,7 +388,7 @@ class ParkSupervisor:
             return {
                 "code": 200,
                 "body": {
-                    "resident_mask": 1 if resident else 0,
+                    "resident_mask": resident_full_mask() if resident else 0,
                     "parked": not resident,
                     "generating": generating,
                     "lock": busy,
@@ -424,12 +432,13 @@ class ParkSupervisor:
                         park_all_peers(holder=holder)
                         self._spawn_engine_locked()
                     avail = mem_available_bytes()
+                    full_mask = resident_full_mask()
                     return {
                         "code": 200,
                         "body": {
                             "ok": True,
-                            "mask": 1,
-                            "resident_mask": 1,
+                            "mask": full_mask,
+                            "resident_mask": full_mask,
                             "parked": False,
                             "generation": self._generation,
                             "mem_available": avail,
@@ -501,7 +510,7 @@ class ParkClient:
 
     def status(self) -> dict[str, Any]:
         if not self.enabled():
-            return {"resident_mask": 1, "parked": False, "generating": 0, "lock": False, "generation": 0}
+            return {"resident_mask": resident_full_mask(), "parked": False, "generating": 0, "lock": False, "generation": 0}
         try:
             return self._call({"cmd": "status"}, timeout=5.0)["body"]
         except Exception:
