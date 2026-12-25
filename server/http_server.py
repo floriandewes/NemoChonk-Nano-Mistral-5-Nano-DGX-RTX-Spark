@@ -590,9 +590,9 @@ def make_handler(
             elif path == "/v1/models":
                 if not self._check_auth():
                     return
-                max_seq = 1048576
+                max_seq = int(os.environ.get("MAX_SEQ_LEN", "1048576"))
                 try:
-                    max_seq = int(client.health().get("max_seq_len", 1048576))
+                    max_seq = int(client.health().get("max_seq_len", max_seq))
                 except Exception:
                     pass
                 self._send_json(
@@ -606,6 +606,7 @@ def make_handler(
                                 "created": int(time.time()),
                                 "owned_by": "mistralai",
                                 "max_model_len": max_seq,
+                                "context_length": max_seq,
                             }
                         ],
                     },
