@@ -39,7 +39,7 @@ show_status() {
   lan_ip="$(primary_lan_addr)"
   url="http://${hhost}:${PORT}"
 
-  if command -v systemctl >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     for unit in nemochonk-engine nemochonk-http; do
       local state
       state=$(systemctl --user is-active "${unit}" 2>/dev/null || true)

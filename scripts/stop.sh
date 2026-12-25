@@ -14,7 +14,7 @@ if [[ "${NC_HOLDING_LOCK:-0}" != "1" ]]; then
   fi
 fi
 
-if command -v systemctl >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
   systemctl --user stop nemochonk-http nemochonk-engine 2>/dev/null || true
   systemctl --user reset-failed nemochonk-http nemochonk-engine 2>/dev/null || true
 fi
